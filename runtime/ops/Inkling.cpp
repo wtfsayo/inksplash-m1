@@ -110,6 +110,9 @@ void Inkling::addMessageGates(metal::CommandGraph &graph, InklingRows x, Inkling
   if (tiles > kMatrixTiles)
     graph.add("inkling_gate_down_mma",{x.buffer,message.buffer,part(0).down,part(1).down,part(2).down,low.buffer},p,
               {(rows + 31) / 32,1,parts},{threads,1,1});
+  else if (tiles == 1)
+    graph.add("inkling_gate_down_decode",{x.buffer,message.buffer,part(0).down,part(1).down,part(2).down,low.buffer},
+              p,{tiles,rank/2,parts},{threads,1,1});
   else
     graph.add("inkling_gate_down",{x.buffer,message.buffer,part(0).down,part(1).down,part(2).down,low.buffer},p,
               {tiles,rank/4,parts},{threads,1,1});

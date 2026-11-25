@@ -206,7 +206,10 @@ inline float2 ink_bf16x2(uint word) { return float2(as_type<float>(word << 16), 
 // 2 * hidden inputs, so one row's 64 outputs run on 16 threadgroups; a thread
 // reads eight weights a load. A threadgroup an output read every row's inputs
 // and norms 64 times: 46 us a call at four rows on an M1 Max.
-constant uint inkGateRows = 8, inkGateOutputs = 4;
+// A decode step's one tile takes 2 outputs a threadgroup, twice prefill's threadgroups: 1.71 ms of an 8-row step's
+// gates instead of 1.85 on an M1 Max; a 512-row prefill took 911 ms with 2 against 890 with 4.
+constant uint inkGateRows = 8;
+template <uint inkGateOutputs>
 kernel void inkling_gate_down(device const float *x0 [[buffer(0)]], device const float *m0 [[buffer(1)]],
  device const bfloat *down0 [[buffer(2)]], device const bfloat *down1 [[buffer(3)]], device const bfloat *down2 [[buffer(4)]],
  device float *low0 [[buffer(5)]], constant InklingParams &p [[buffer(6)]],
@@ -290,6 +293,8 @@ kernel void inkling_gate_down(device const float *x0 [[buffer(0)]], device const
     low[ulong(p.output.offset) + ulong(first + r) * p.output.stride + k0 + o] = float(bfloat(s));
   }
 }
+template [[host_name("inkling_gate_down")]] kernel void inkling_gate_down<4>(device const float *, device const float *, device const bfloat *, device const bfloat *, device const bfloat *, device float *, constant InklingParams &, uint3, uint, uint, uint);
+template [[host_name("inkling_gate_down_decode")]] kernel void inkling_gate_down<2>(device const float *, device const float *, device const bfloat *, device const bfloat *, device const bfloat *, device float *, constant InklingParams &, uint3, uint, uint, uint);
 // inkling_gate_down for steps of more than one 8-row tile (prefill): the
 // same h[row][k] as 8x8 matrix multiplies over tiles of inkGateMmaRows rows,
 // simdgroup s computing outputs 8s..8s+7 of every 8 rows of the tile over
