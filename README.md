@@ -1,4 +1,4 @@
-# inksplash-m1: Inkling 2 Mini on Splash for M1/M2 Macs
+# inksplash-m1: Inkling 2 Mini and SenseNova-Loop-9B on M1/M2 Macs
 
 ![inksplash-m1: Inkling 2 Mini decodes 2.5× faster on an M1 Max: 74.6 tok/s against mlx-vlm 29.5 and llama.cpp 25.1](.github/banner.png)
 
@@ -181,6 +181,10 @@ uv run --with-requirements install/requirements.txt python -m server.server \
 ```
 
 For offline weight experiments, see [weight editing on Apple silicon](bench/weight-edits/README.md). It includes the matched stock and edited GGUF builder for Inkling and the mixed-precision calibration tools for SenseNova. The repository does not contain model weights.
+
+## Earlier M1 Max work
+
+The [27B Studio tuning branch](https://github.com/wtfsayo/inksplash-m1/tree/studio-tune-16) preserves the 1.6-based engine and its benchmark history. For the newer upstream engine, see the merged [MoE column tiles](https://github.com/paperniuk/splash/pull/98) and [Inkling relative attention](https://github.com/paperniuk/splash/pull/99). Those branches use a different Inkling implementation; they are not prerequisites for this branch's DSpark, DFlash2 or LoRA paths.
 
 ## The rest of Splash
 
