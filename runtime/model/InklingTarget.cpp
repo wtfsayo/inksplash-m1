@@ -2,6 +2,7 @@
 
 #include "model/Inkling.hpp"
 #include "ops/Linear.hpp"
+#include "ops/Lora.hpp"
 #include "ops/MoE.hpp"
 #include "ops/Normalization.hpp"
 #include "ops/PageStorage.hpp"
@@ -210,6 +211,19 @@ void InklingTarget::addPrefillLayer(PrefillStep &step, uint32_t visit) const {
   const ops::InklingRows values = fused ? ops::InklingRows{h.packed, 1024, INKLING_PACKED_WIDTH, INKLING_VALUE_OFFSET}
                                         : ops::InklingRows{h.value, 1024, 1024, 0};
   const uint32_t kv = geometry_.attentionKvHeads * geometry_.attentionHeadDimension;
+  // Each delta reads the same normalized input as its base projection. Q
+  // always occupies the first columns; K/V switch to separate rows when
+  // the full layer or the loop's message gates give them distinct inputs.
+  const uint32_t q = geometry_.attentionWidth;
+  const auto adapt = [&](const InklingLora &lora, const metal::MetalBuffer &input, uint32_t from,
+                         const metal::MetalBuffer &output, uint32_t to, uint32_t stride, uint32_t column) {
+    // The FFN's hidden mix is not live yet; its fp32 rows hold any rank <= d.
+    ops::addLora(step.graph, input, lora.a, lora.b, h.hidden, output, rows,
+                 {from, to, stride, column, lora.rank, lora.scale});
+  };
+  if (w.loraQ) adapt(*w.loraQ, normed(0), d, h.packed, q, INKLING_PACKED_WIDTH, 0);
+  if (w.loraK) adapt(*w.loraK, normed(1), d, keys.buffer, kv, keys.stride, keys.offset);
+  if (w.loraV) adapt(*w.loraV, normed(2), d, values.buffer, kv, values.stride, values.offset);
   const uint32_t taps = geometry_.attentionKvHeads * Layout::convolutionTaps;
   ops::InklingRows keyTaps{}, valueTaps{};
   if (!sliding) {
@@ -248,6 +262,7 @@ void InklingTarget::addPrefillLayer(PrefillStep &step, uint32_t visit) const {
                                            std::span(histories).first(sequences.size()), attentionRows,
                                            geometry_.kvLayout, sliding);
   linear.addProjection(step.graph, h.attention, w.output, h.branch, rows, b.linearScratch);
+  if (w.loraO) adapt(*w.loraO, h.attention, q, h.branch, d, d, 0);
   // The residual, f32: the branch's convolution plus the stream, but at a
   // block boundary, which keeps its input as a block instead.
   const ops::InklingRows residual{h.residual, d, d, 0};

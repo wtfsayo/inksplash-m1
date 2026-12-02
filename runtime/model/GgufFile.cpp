@@ -218,6 +218,7 @@ void GgufFile::parse(WeightSource &source, uint32_t file, GgufContents contents)
     case kFloat32: metadata_.floats[key] = reader.scalar<float>(); break;
     case kFloat64: metadata_.floats[key] = reader.scalar<double>(); break;
     case kArray: {
+      hasArrayMetadata_ = true;
       // Small numeric arrays of any key are kept; strings and long arrays
       // (vocabularies, merges, token types) are skipped without reading them,
       // but for the rotation's.

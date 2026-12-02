@@ -331,6 +331,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Flint.cpp \
 	runtime/model/Inkling.cpp \
 	runtime/model/InklingImage.cpp \
+	runtime/model/InklingLora.cpp \
 	runtime/model/InklingSteps.cpp \
 	runtime/model/InklingTarget.cpp \
 	runtime/model/QwenVision.cpp \

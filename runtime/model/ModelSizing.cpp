@@ -97,6 +97,7 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
             weights.loadedBytes += gguf::loadedBytes(planInklingEmbedding(checkpoint));
           }
           weights.loadedBytes += residentExpertSlotsBytes(layout.experts);
+          if (const auto sidecar = findInklingLora(root)) weights.loadedBytes += inklingLoraBytes(layout, *sidecar);
           return weights;
         } else {
         if (descriptor.targetSource == TargetSource::Gguf) {

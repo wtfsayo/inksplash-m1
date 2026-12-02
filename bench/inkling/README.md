@@ -142,6 +142,21 @@ uv run --with-requirements install/requirements.txt --with transformers \
 python3 bench/inkling/agent/run_pi.py /tmp/inkling-pi
 ```
 
+To apply an attention LoRA, add `--lora /path/to/adapter.gguf` to `assemble.py`.
+It links the sidecar as `lora.gguf` at the model root, separate from the target
+shards. Either draft works; only the target is adapted. Reassemble without
+`--lora` to remove the link and use the base target again.
+
+The sidecar must declare `general.architecture` = `inkling2_loop` or `inkling2`,
+`general.type` = `adapter`, `adapter.type` = `lora`, and a positive floating-point
+`adapter.lora.alpha`. It may contain any nonempty subset of Q, K, V and output
+projections for the 24 **stored** layers (0–23). Each needs both
+`blk.N.attn_{q,k,v,output}.weight.lora_a` and its `.lora_b` partner, F16 or F32,
+in GGUF dimension order `[input, rank]` and `[rank, output]` (`1 ≤ rank ≤ 2304`).
+DoRA, per-tensor scaling and other adapter metadata are not supported. Each visit of a
+layer applies the same delta, scaled by `alpha / rank`; the draft and base
+weights are never rewritten.
+
 `serve.py` is a test server, not a production one: it serves one request at a time, renders prompts with
 the model's chat template, and parses Inkling's reasoning, text and tool-call messages. It logs every
 request's prefill and decode timings to `--log`.

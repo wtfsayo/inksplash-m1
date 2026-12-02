@@ -183,6 +183,13 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   records.insert(records.end(), result.vision.files.begin(),
                  result.vision.files.end());
   result.manifestFingerprintSha256 = weightManifestFingerprint(records);
+  if (const auto sidecar = findInklingLora(root)) {
+    auto *inkling = std::get_if<InklingWeights>(&result.target);
+    if (!inkling) throw std::invalid_argument("lora.gguf is supported only for Inkling-2-Mini");
+    const std::string identity = " lora.gguf " + loadInklingLora(backend, *inkling, *sidecar);
+    inkling->manifestFingerprintSha256 = weightDigest(inkling->manifestFingerprintSha256 + identity);
+    result.manifestFingerprintSha256 = weightDigest(result.manifestFingerprintSha256 + identity);
+  }
   requireCompatibleModel(result);
   return result;
 }

@@ -1,7 +1,7 @@
 """Lays out a Splash model folder for Inkling 2 Mini from the netprojects MLX 4-bit download, or from
 unsloth's GGUF with that download's config and tokenizer.
 
-  python3 assemble.py SOURCE OUT [--dflash2 DRAFT] [--gguf FILE]
+  python3 assemble.py SOURCE OUT [--dflash2 DRAFT] [--gguf FILE] [--lora FILE]
 
 SOURCE is a download of https://huggingface.co/netprojects/Inkling-2-Mini-MLX-4bit (its four
 model shards, mtp.safetensors, config, tokenizer and template; with --gguf its config, tokenizer and
@@ -15,6 +15,7 @@ template alone). OUT gets symlinks to SOURCE's files, no copies of the weights:
                          https://huggingface.co/incoai/Inkling-2-Mini-DFlash2 (config.json and
                          model.safetensors), else the release's DSpark drafter (mtp.safetensors)
   OUT/tokenizer/         tokenizer, template and config
+  OUT/lora.gguf          optional Inkling GGUF attention adapter (--lora FILE)
 """
 
 import argparse
@@ -27,6 +28,7 @@ parser.add_argument("source")
 parser.add_argument("out")
 parser.add_argument("--dflash2", help="a download of incoai/Inkling-2-Mini-DFlash2")
 parser.add_argument("--gguf", help="an Inkling 2 Mini GGUF file (unsloth/Inkling-2-Mini-GGUF) as the target")
+parser.add_argument("--lora", type=pathlib.Path, help="an Inkling attention LoRA GGUF sidecar for the target")
 args = parser.parse_args()
 source, out = pathlib.Path(args.source).resolve(), pathlib.Path(args.out).resolve()
 shards = sorted(source.glob("model-*-of-*.safetensors"))
@@ -38,6 +40,12 @@ if args.gguf:
         raise SystemExit("--gguf needs --dflash2: the DSpark drafter ships with the MLX download alone")
 elif not shards or not (source / "mtp.safetensors").exists():
     raise SystemExit(f"{source} has no model shards or no mtp.safetensors")
+sidecar = out / "lora.gguf"
+adapter = args.lora.resolve() if args.lora else None
+if adapter and (not adapter.is_file() or args.lora.suffix != ".gguf"):
+    raise SystemExit(f"{adapter} is not a .gguf file")
+if sidecar.exists() and not sidecar.is_symlink() and adapter != sidecar:
+    raise SystemExit(f"{sidecar} is not an assembly symlink; move it before reassembling")
 for sub in ("target", "draft", "tokenizer"):
     (out / sub).mkdir(parents=True, exist_ok=True)
 
@@ -68,6 +76,10 @@ for item in source.iterdir():
     if item.name in ("config.json", "mtp.safetensors") or item.name.startswith((".", "model-")):
         continue
     link(item, out / "tokenizer" / item.name)
+if adapter and adapter != sidecar:
+    link(adapter, sidecar)
+elif sidecar.is_symlink():
+    sidecar.unlink()
 (out / "model.json").write_text(json.dumps({
     "version": 1, "model": "inkling-2-mini-gguf" if args.gguf else "inkling-2-mini-np-4bit",
     "family": "Inkling-2-Mini", "target_format": "gguf" if args.gguf else "mlx-affine", "vision_format": "none",

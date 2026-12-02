@@ -9,6 +9,8 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -95,6 +97,12 @@ struct InklingConvolutionWeights final {
   ops::QuantizedSegment weightProjection;
 };
 
+struct InklingLora final {
+  metal::MetalBuffer a, b;
+  uint32_t rank;
+  float scale;
+};
+
 struct InklingLayerWeights final {
   ops::Projection queryRelativeGate, key, value, output;
   // A sliding layer's q|r|gate rows alone, for a visit whose k and v read rows
@@ -108,6 +116,7 @@ struct InklingLayerWeights final {
   std::array<InklingControllerWeights, 4> controllers;
   metal::MetalBuffer attentionInputQuery, mlpInputQuery;
   ops::BlockMoeWeights moe;
+  std::optional<InklingLora> loraQ, loraK, loraV, loraO;
 };
 
 struct InklingWeights final : QwenTargetWeightsBase {
@@ -125,6 +134,13 @@ enum class TargetSource : uint8_t;
 [[nodiscard]] InklingWeights loadInklingWeights(metal::MetalBackend &backend, InklingLayout layout,
                                                 WeightImages &images, const std::filesystem::path &directory,
                                                 TargetSource source, const ExpertStoreOptions &options);
+// Locate a sidecar without treating a broken link as an unadapted target.
+[[nodiscard]] std::optional<std::filesystem::path> findInklingLora(const std::filesystem::path &root);
+// Preflight the same pairs as the loader and charge their resident F16 matrices.
+[[nodiscard]] uint64_t inklingLoraBytes(const InklingLayout &layout, const std::filesystem::path &path);
+// Loads the assembly's optional attention adapter, returning its content SHA-256.
+[[nodiscard]] std::string loadInklingLora(metal::MetalBackend &backend, InklingWeights &weights,
+                                          const std::filesystem::path &path);
 
 [[nodiscard]] inline const ops::BlockMoeWeights *qwenMoeBlock(const InklingLayerWeights &layer) noexcept {
   return &layer.moe;
