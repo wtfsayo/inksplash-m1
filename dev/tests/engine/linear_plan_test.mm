@@ -1316,7 +1316,7 @@ void producerTableContract(metal::MetalBackend &backend) {
     buffers.laneRows = allocate(backend, kLanes * sizeof(SplashLaneRows));
     buffers.rows = buffers.laneCap = kRows;
     buffers.decayWeights = allocate(backend, shape.valueHeads * 4);
-    buffers.timeBias = allocate(backend, shape.valueHeads * 2);
+    buffers.timeBias = allocate(backend, shape.valueHeads * 4);
     buffers.mixerNorm = {allocate(backend, shape.headDimension * 2)};
     buffers.hidden = allocate(backend, kRows * shape.valueHeads * shape.headDimension * 2);
     buffers.tree = allocate(backend, kRows * sizeof(SplashTreeRow));

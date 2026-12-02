@@ -10,7 +10,7 @@ SafetensorsTargetLoader::SafetensorsTargetLoader(metal::MetalBackend &backend, W
     : backend_(backend), images_(images), planned_(std::make_shared<Planned>(directory)), experts_(experts) {
   planned_->images =
       safetensors::planImages(planned_->checkpoint, geometry, {.streamExperts = experts.memoryBytes != 0});
-  float32Norms_ = safetensors::float32Norms(safetensors::moduleNames(planned_->checkpoint));
+  float32Norms_ = geometry.float32NormsOnly || safetensors::float32Norms(safetensors::moduleNames(planned_->checkpoint));
 }
 
 StreamedBlocks SafetensorsTargetLoader::streamedExperts() const {

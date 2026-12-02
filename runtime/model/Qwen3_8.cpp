@@ -1,4 +1,5 @@
 #include "model/Qwen3_8.hpp"
+#include "model/SenseNovaLoop.hpp"
 #include "model/QwenTargetLoader.hpp"
 
 #include <cstring>
@@ -70,6 +71,34 @@ Qwen3_8Weights loadQwen3_8Weights(metal::MetalBackend &backend, Qwen3_8Layout la
   if (const auto *gguf = std::get_if<std::reference_wrapper<GgufTargetLoader>>(&files))
     if (const std::optional<GgufRotation> &rotation = gguf->get().rotation()) rotateInputs(backend, weights, *rotation);
   return weights;
+}
+
+const ops::BlockMoeWeights *qwenMoeBlock(const SenseNovaLoopLayerWeights &) noexcept { return nullptr; }
+std::optional<ops::SwiGluProjections> denseFfn(const SenseNovaLoopLayerWeights &layer) noexcept {
+  return ops::SwiGluProjections{&layer.gateProjection, &layer.upProjection, &layer.downProjection};
+}
+
+SenseNovaLoopWeights loadSenseNovaLoopWeights(metal::MetalBackend &backend, SenseNovaLoopLayout layout,
+                                             const QwenTargetFiles &files) {
+  const auto readFfn = [&](WeightFile &file, SenseNovaLoopLayerWeights &layer, const BlockTargetFormat &format,
+                           uint32_t index) {
+    layer.gateProjection = format.projection(file, layout.intermediateSize, layout.hiddenSize, "mlp-gate");
+    layer.upProjection = format.projection(file, layout.intermediateSize, layout.hiddenSize, "mlp-up");
+    layer.downProjection = format.projection(file, layout.hiddenSize, layout.intermediateSize, "mlp-down");
+    if (index >= layout.manifoldFirstLayer && index < layout.manifoldEndLayer) {
+      const uint64_t streams = layout.manifoldStreams, coefficients = 2 * streams + streams * streams;
+      const auto readRouter = [&](ops::ManifoldHyperRouter &router) {
+        router.weight = file.section(coefficients * streams * layout.hiddenSize * sizeof(float), "manifold-weight");
+        router.bias = file.section(coefficients * sizeof(float), "manifold-bias");
+      };
+      readRouter(layer.attentionRouter);
+      readRouter(layer.ffnRouter);
+    }
+  };
+  return loadQwenTarget<SenseNovaLoopWeights>(
+      backend, layout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &) {
+        return readQwenTargetWeights<SenseNovaLoopWeights>(layout, loader, format, readFfn);
+      });
 }
 
 } // namespace splash::model

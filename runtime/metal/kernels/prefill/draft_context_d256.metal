@@ -1,0 +1,8 @@
+#define SPLASH_DRAFT_QUERY_HEADS 16u
+#define SPLASH_DRAFT_KV_HEADS 4u
+#define SPLASH_DRAFT_HEAD_DIMENSION 256u
+#define draft_context_kv_phase draft_context_kv_phase_d256
+#define prefill_draft_context_kv prefill_draft_context_kv_d256
+#define prefill_draft_context_store prefill_draft_context_store_d256
+#define prefill_draft_context_load prefill_draft_context_load_d256
+#include "draft_context.metal"

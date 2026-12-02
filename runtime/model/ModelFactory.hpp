@@ -32,8 +32,18 @@ class QwenStateStorage;
 class SsdReaders;
 class VisionLoader;
 
-using TargetWeights = std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWeights, FlintWeights, InklingWeights>;
+using TargetWeights = std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWeights, FlintWeights, InklingWeights, SenseNovaLoopWeights>;
 using DraftWeights = std::variant<DFlashDraftWeights, DSparkDraftWeights>;
+
+// Inkling's draft rows (including its final norm) use its own layer mapping.
+template <class Weights>
+[[nodiscard]] QwenTargetGeometry targetGeometryForDraft(const Weights &weights, const DraftLayout &draft) {
+  if constexpr (std::is_same_v<Weights, InklingWeights>)
+    return qwenTargetGeometry(weights, draftTargetLayerIds(draft));
+  else
+    return qwenTargetGeometry(weights, draftTargetLayerIds(draft), draftFinalNormFeature(draft));
+}
+
 
 // How a model loads beside its descriptor: with streamedTableBytes, the rows
 // of a table the target's GGUF holds (model/ModelSizing.hpp) stream from its
@@ -171,6 +181,7 @@ void requireCompatibleModel(const LoadedModel &model);
 [[nodiscard]] SparseRowStoreOptions streamedTableRows(const Qwen3_8Layout &layout);
 [[nodiscard]] SparseRowStoreOptions streamedTableRows(const Qwen3_6MoeLayout &layout);
 [[nodiscard]] SparseRowStoreOptions streamedTableRows(const FlintLayout &layout);
+[[nodiscard]] SparseRowStoreOptions streamedTableRows(const SenseNovaLoopLayout &layout);
 [[nodiscard]] SparseRowStoreOptions streamedTableRows(const InklingLayout &layout);
 
 // The vision role's source, planned; null for a model without vision.

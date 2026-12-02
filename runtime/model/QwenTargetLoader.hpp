@@ -117,9 +117,9 @@ template <class Weights, class Layout, class Files, class ReadFfn>
 readQwenTargetWeights(const Layout &layout, Files &&files, const BlockTargetFormat &format, ReadFfn readFfn) {
   Weights result;
   result.layout = layout;
-  result.layers.reserve(layout.layers);
+  result.layers.reserve(layout.weightLayers());
 
-  for (uint32_t layerIndex = 0; layerIndex < layout.layers; ++layerIndex) {
+  for (uint32_t layerIndex = 0; layerIndex < layout.weightLayers(); ++layerIndex) {
     const bool fullAttention = layout.isFullAttentionLayer(layerIndex);
     WeightFile file = files.layer(layerIndex);
     auto &layer = result.layers.emplace_back();

@@ -50,6 +50,16 @@ UNUSABLE = {
         "--thinking-token-budget",
         "--thinking-end-text",
     },
+    "SenseNova-Loop-9B": {
+        "--language-only",
+        "--max-image-pixels",
+        "--expert-memory",
+        "--ple-memory",
+        "--sparse-kv-memory",
+        "--disable-ane",
+        "--ane-ffn-share",
+        "--ane-ffn-minimum-rows",
+    },
 }
 
 
@@ -63,14 +73,16 @@ class OptionReportTests(unittest.TestCase):
             {name: set(family["unusable"]) for name, family in report.items()},
             UNUSABLE,
         )
-        # Flint serves its native window alone; YaRN stretches the others'.
+        # Flint serves its native window; SenseNova always uses its trained scaling.
         self.assertEqual(
             {
                 name: (family["context_tokens"], family["max_context_tokens"])
                 for name, family in report.items()
             },
             {
-                name: (262144, 262144 if name == "Flint" else 1010000)
+                name: {"SenseNova-Loop-9B": (524288, 524288), "Flint": (262144, 262144)}.get(
+                    name, (262144, 1010000)
+                )
                 for name in UNUSABLE
             },
         )

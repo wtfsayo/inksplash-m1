@@ -60,7 +60,11 @@ using splash::test::require;
 // KV heads of a layout, whose values a QSA family keeps token-major for its
 // sparse kernels.
 using Geometry = splash::test::AttentionGeometry;
-const std::vector<Geometry> kGeometries = splash::test::familyAttentionGeometries();
+const std::vector<Geometry> kGeometries = [] {
+  auto geometries = splash::test::familyAttentionGeometries();
+  geometries.push_back({16, 4, 256, kv::Reads::EveryPage});
+  return geometries;
+}();
 
 // A lane of the narrow cap's rows (a decode lane of up to eight), one tile.
 constexpr uint32_t kLaneRows = ops::kNarrowLaneRows;
@@ -103,8 +107,8 @@ ops::AttentionPlan planOf(kv::ChunkedPrefillParams sequence, uint32_t queryHeads
 std::string pipelineName(bool split, uint32_t queryHeads, kv::Layout layout) {
   const bool sparse = selectsBlocks(layout);
   // The kernels of four KV heads, the first compiled, have no suffix.
-  const std::string suffix = layout.kvHeads == 4 ? "" : "_kv" + std::to_string(layout.kvHeads) + "_g" +
-                                                            std::to_string(queryHeads / layout.kvHeads);
+  const std::string suffix = layout.kvHeads == 4 && queryHeads == 24 ? "" :
+      "_kv" + std::to_string(layout.kvHeads) + "_g" + std::to_string(queryHeads / layout.kvHeads);
   const std::string format = layout.format == kv::Format::Int8 ? "q8_" : "bf16_";
   const std::string sgf = gTile == ops::AttentionTile::Register ? "_sgf" : "";
   return "attention_" +

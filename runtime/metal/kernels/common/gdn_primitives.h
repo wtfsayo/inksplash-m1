@@ -82,13 +82,13 @@ struct GdnGates {
 };
 
 inline GdnGates gdn_gates(device const bfloat *packed_row,
-                          device const bfloat *dt_bias,
+                          device const float *dt_bias,
                           device const float *a_scale, uint b_offset,
                           uint a_offset, uint head) {
   float b = float(packed_row[b_offset + head]);
   GdnGates gates;
   gates.beta = bfloat(splash_sigmoid(b));
-  bfloat x = bfloat(float(packed_row[a_offset + head]) + float(dt_bias[head]));
+  bfloat x = bfloat(float(packed_row[a_offset + head]) + dt_bias[head]);
   float xf = float(x);
   bfloat softplus =
       bfloat(max(xf, 0.0f) +

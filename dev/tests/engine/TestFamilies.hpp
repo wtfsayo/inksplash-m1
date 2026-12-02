@@ -107,7 +107,7 @@ template <class Family> [[nodiscard]] AttentionGeometry attentionGeometry(const 
 // and Flint's) are compiled for F32 norms alone.
 template <class Runs> [[nodiscard]] std::vector<bool> normsOfFamilies(Runs runs) {
   bool bfloat16 = false;
-  model::forEachFamily([&](const auto &family) { bfloat16 = bfloat16 || (family.loadsSafetensors && runs(family)); });
+  model::forEachFamily([&](const auto &family) { bfloat16 = bfloat16 || (family.loadsSafetensors && !family.float32NormsOnly && runs(family)); });
   return bfloat16 ? std::vector<bool>{false, true} : std::vector<bool>{true};
 }
 // The norms the families of a GDN shape store.

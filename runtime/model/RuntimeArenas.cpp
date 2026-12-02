@@ -133,7 +133,7 @@ prefillTensorBytes(const RuntimeGeometry &geometry,
     linear.include(operators.linear().scratchSize(projection, kPrefillRows));
   // The ANE FFN split's GPU part of gate and up, at any share: a split takes
   // a target whose every layer has a dense FFN.
-  if (geometry.target.ffnKind == QwenFfnKind::Dense)
+  if (geometry.target.ffnKind == QwenFfnKind::Dense && !geometry.target.manifoldStreams)
     for (const auto &projection : geometry.target.gateUpProjections)
       linear.include(ops::AneFfn::prefillScratchSize(operators.linear(), projection));
   const auto &draft = geometry.draft;

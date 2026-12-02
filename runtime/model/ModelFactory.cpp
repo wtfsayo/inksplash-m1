@@ -73,6 +73,11 @@ TargetWeights readTarget(metal::MetalBackend &backend, const FlintLayout &layout
   return loadFlintWeights(backend, layout, files);
 }
 
+TargetWeights readTarget(metal::MetalBackend &backend, const SenseNovaLoopLayout &layout,
+                         const QwenTargetFiles &files) {
+  return loadSenseNovaLoopWeights(backend, layout, files);
+}
+
 } // namespace
 
 SparseRowStoreOptions streamedTableRows(const Qwen3_8Layout &) { return {}; }
@@ -80,6 +85,7 @@ SparseRowStoreOptions streamedTableRows(const Qwen3_8Layout &) { return {}; }
 SparseRowStoreOptions streamedTableRows(const Qwen3_6MoeLayout &) { return {}; }
 
 SparseRowStoreOptions streamedTableRows(const FlintLayout &) { return {}; }
+SparseRowStoreOptions streamedTableRows(const SenseNovaLoopLayout &) { return {}; }
 
 SparseRowStoreOptions streamedTableRows(const InklingLayout &) { return {}; }
 
@@ -139,7 +145,7 @@ QwenTargetGeometry plannedTargetGeometry(metal::MetalBackend &backend, const std
   const TargetWeights target = loadTarget(backend, images, root, descriptor,
                                           {.streamedTableBytes = streamedTableBytes, .readers = std::move(readers)});
   return std::visit(
-      [&](const auto &weights) { return qwenTargetGeometry(weights, draftTargetLayerIds(descriptor.draft)); }, target);
+      [&](const auto &weights) { return targetGeometryForDraft(weights, descriptor.draft); }, target);
 }
 
 LoadedModel loadModel(metal::MetalBackend &backend,

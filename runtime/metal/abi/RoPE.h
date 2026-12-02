@@ -22,20 +22,24 @@ struct RopeTableParams {
   // What the target table's cosines and sines are scaled by: YaRN's
   // attention factor, 1 without YaRN (model::RopeScaling).
   float target_scale;
+#ifdef __METAL_VERSION__
+  uint32_t draft_pairs;
+#else
+  uint32_t draft_pairs = 0;
+#endif
 };
 
-static_assert(sizeof(RopeTableParams) == 12,
-              "RoPE table parameters are 12 bytes on both sides");
+static_assert(sizeof(RopeTableParams) == 16, "RoPE table parameters must match Metal");
 
 // Draft rows of consecutive positions from start_position, the rows a
 // restore computes its rings from again (ops::RoPE::addDraftRangeTables).
 struct RopeRangeParams {
   uint32_t rows;
   uint32_t start_position;
+  uint32_t draft_pairs;
 };
 
-static_assert(sizeof(RopeRangeParams) == 8,
-              "RoPE range parameters are 8 bytes on both sides");
+static_assert(sizeof(RopeRangeParams) == 12, "RoPE range parameters must match Metal");
 
 // The target rows of a decode step's `rows` packed rows over `lanes` lanes
 // (ops::RoPE::addTreeTables), which its selector lays out on the device: lane

@@ -328,6 +328,36 @@ class GgufMetadataTests(unittest.TestCase):
             ):
                 gguf.model_config(self.metadata(values))
 
+    def test_sensenova_config_uses_physical_layers(self):
+        values = fixture()
+        values |= {
+            "general.architecture": "sensenova_loop",
+            "sensenova_loop.block_count": 57,
+            "sensenova_loop.nextn_predict_layers": 1,
+            "sensenova_loop.embedding_length": 4096,
+            "sensenova_loop.context_length": 524288,
+            "sensenova_loop.attention.head_count": 16,
+            "sensenova_loop.attention.head_count_kv": 4,
+            "sensenova_loop.attention.key_length": 256,
+            "sensenova_loop.loop.start": 4,
+            "sensenova_loop.loop.end": 28,
+            "sensenova_loop.loop.count": 2,
+            "sensenova_loop.mhc.start": 4,
+            "sensenova_loop.mhc.end": 28,
+            "sensenova_loop.mhc.streams": 2,
+            "sensenova_loop.mhc.iterations": 20,
+            "sensenova_loop.mhc.fixed_identity": False,
+            "sensenova_loop.mhc.pre_scale": 1.0,
+        }
+        config = gguf.model_config(self.metadata(values))
+        self.assertEqual(config["model_type"], "sensenova_loop")
+        self.assertEqual(config["text_config"]["num_hidden_layers"], 32)
+        self.assertEqual(config["loop_settings"], {"start": 4, "end": 28, "eval_count": 2})
+        self.assertEqual(config["mhc"]["streams"], 2)
+        values["sensenova_loop.loop.count"] = 4
+        with self.assertRaisesRegex(models.ModelError, "invalid GGUF loop layer count"):
+            gguf.model_config(self.metadata(values))
+
     def test_vision_config_derives_the_position_grid_and_rejects_other_towers(self):
         vision = self.metadata(vision_fixture())
         # 768-pixel images in 16-pixel patches: a 48 x 48 position grid.

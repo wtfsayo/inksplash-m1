@@ -25,7 +25,7 @@ public:
       metal::MetalBuffer targetCosine, metal::MetalBuffer targetSine,
       metal::MetalBuffer draftCosine, metal::MetalBuffer draftSine,
       RopeTableParams rows, uint32_t maximumRows,
-      uint32_t targetPairs = SPLASH_TARGET_ROPE_PAIRS);
+      uint32_t targetPairs = SPLASH_TARGET_ROPE_PAIRS, uint32_t draftPairs = SPLASH_DRAFT_ROPE_PAIRS);
   // The target's table rows of a decode step's rows (`step`), which its
   // selector lays out on the device: lane l's rows (`layout`, a
   // SplashLaneRows a lane) each at its anchor's RoPE position anchors[l]
@@ -42,7 +42,8 @@ public:
                                   metal::MetalBuffer draftInverseFrequencies,
                                   metal::MetalBuffer draftCosine,
                                   metal::MetalBuffer draftSine, uint32_t rows,
-                                  uint32_t startPosition, uint32_t maximumRows);
+                                  uint32_t startPosition, uint32_t maximumRows,
+                                  uint32_t draftPairs = SPLASH_DRAFT_ROPE_PAIRS);
 };
 
 } // namespace splash::ops

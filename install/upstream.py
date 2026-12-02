@@ -435,14 +435,8 @@ def mlx_target(repo, language_only):
     """The MLX target in repo, which serves images unless language_only."""
     required = {"config.json", "tokenizer.json", "tokenizer_config.json"}
     missing = sorted(required - repo.files)
-    # Serving text only drops the processor requirement and no other.
-    processor = language_only or any(n in repo.files for n in PROCESSOR_FILES)
-    if missing or not processor:
-        # A checkpoint that lacks only the processor can serve text.
-        refusal = models.ModelError if missing else models.VisionError
-        if not processor:
-            missing.append(" or ".join(PROCESSOR_FILES))
-        raise refusal(
+    if missing:
+        raise models.ModelError(
             f"target repository {repo.name} is missing: {', '.join(missing)}. "
             "Configuration, tokenizer and processor must come from the target "
             "repository"
@@ -455,8 +449,15 @@ def mlx_target(repo, language_only):
     # tower in a shard of its own is not the target's (an OptiQ checkpoint
     # keeps it in a subdirectory).
     files |= {"target/" + n: n for n in _weight_files(repo, exclude=VISION_TOWER)}
+    if "model.fp32norms.safetensors" in repo.files:
+        files["target/model.fp32norms.safetensors"] = "model.fp32norms.safetensors"
     vision_format = "none"
-    if not language_only:
+    if family.vision and not language_only:
+        if not any(n in repo.files for n in PROCESSOR_FILES):
+            raise models.VisionError(
+                f"target repository {repo.name} is missing: {' or '.join(PROCESSOR_FILES)}. "
+                "Configuration, tokenizer and processor must come from the target repository"
+            )
         # The text passed, so a refusal of the tower's processor, shards or
         # configuration refuses the vision alone.
         try:

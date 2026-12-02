@@ -134,8 +134,8 @@ void checkDense(const std::filesystem::path &directory) {
   check(decay && decay->conversion == model::gguf::Conversion::None && grouped(decay->source.order, 0, 1, g),
         "planner keeps the decay F32 and groups its value heads");
   const auto *bias = copyOf(gdn, "blk.0.ssm_dt.bias");
-  check(bias && bias->conversion == model::gguf::Conversion::NarrowToBfloat16 && grouped(bias->source.order, 0, 1, g),
-        "planner narrows the time bias to bf16 and groups its value heads");
+  check(bias && bias->conversion == model::gguf::Conversion::None && grouped(bias->source.order, 0, 1, g),
+        "planner keeps the time bias F32 and groups its value heads");
 
   // A token table of every type the gathers read, F16 and BF16 among them, but llama.cpp's NVFP4, whose rows the
   // writer converts: copied as stored.

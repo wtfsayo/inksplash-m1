@@ -27,7 +27,7 @@ from dev.tests.installer_fixtures import (
     write_gguf,
     write_target,
 )
-from install import assembly, hub, local, models, upstream
+from install import assembly, families, hub, local, models, upstream
 
 GGUF_REPO = "unsloth/Qwen3.6-35B-A3B-GGUF"
 
@@ -235,6 +235,18 @@ class LocalModelTest(unittest.TestCase):
             models.ModelError, f"the Hub cache has no snapshot of {missing}; {remedy}"
         ):
             self.prepare(target)
+
+    def test_sensenova_links_fp32_norms_and_draft_without_a_vision_processor(self):
+        family = families.named("SenseNova-Loop-9B")
+        target = mlx_target(self.root / "target", family)
+        draft = draft_dir(self.root / "draft", family)
+        sidecar = target / "model.fp32norms.safetensors"
+        sidecar.write_bytes(b"original norm values")
+        prepared = self.prepare(target, draft)
+        record = assembly.verify(prepared, full=True)
+        self.assertEqual((record["family"], record["vision_format"]), (family.name, "none"))
+        self.assertEqual((prepared / "target" / sidecar.name).resolve(), sidecar)
+        self.assertEqual((prepared / "draft/model.safetensors").resolve(), draft / "model.safetensors")
 
     def test_an_mlx_target_serves_images_with_its_own_tower(self):
         shards = {

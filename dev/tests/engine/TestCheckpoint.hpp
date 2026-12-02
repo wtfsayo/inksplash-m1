@@ -112,8 +112,8 @@ inline std::vector<SyntheticTensor> draftTensors(const model::DFlashDraftLayout 
 }
 
 // The tensors of an MLX target of layout as mlx-lm saves it, which
-// model/SafetensorsImage.cpp reads: bf16 norms, convolution, A_log and
-// dt_bias, and each quantized module's codes, scales and biases in the bits
+// model/SafetensorsImage.cpp reads: bf16 norms, convolution and A_log, BF16 or
+// F32 dt_bias, and each quantized module's codes, scales and biases in the bits
 // and group size quantization(module) gives, as MLX packs them.
 template <class Layout, class Quantization>
 std::vector<SyntheticTensor> mlxTargetTensors(const Layout &layout, Quantization quantization) {
@@ -151,7 +151,7 @@ std::vector<SyntheticTensor> mlxTargetTensors(const Layout &layout, Quantization
       quantized(gdn + "in_proj_a", layout.gdnValueHeads, hidden);
       bfloat16(gdn + "conv1d.weight", {layout.convolutionDimension, model::kGdnConvolutionTaps, 1});
       bfloat16(gdn + "A_log", {layout.gdnValueHeads});
-      bfloat16(gdn + "dt_bias", {layout.gdnValueHeads});
+      result.push_back({gdn + "dt_bias", layer % 2 ? "BF16" : "F32", {layout.gdnValueHeads}});
       bfloat16(gdn + "norm.weight", {layout.gdnHeadDimension});
       quantized(gdn + "out_proj", hidden, layout.attentionWidth);
     }
@@ -236,7 +236,7 @@ std::vector<SyntheticTensor> floatTargetTensors(const Layout &layout, Format for
       bfloat16(gdn + "in_proj_a.weight", {layout.gdnValueHeads, hidden});
       bfloat16(gdn + "conv1d.weight", {layout.convolutionDimension, 1, model::kGdnConvolutionTaps});
       bfloat16(gdn + "A_log", {layout.gdnValueHeads});
-      bfloat16(gdn + "dt_bias", {layout.gdnValueHeads});
+      result.push_back({gdn + "dt_bias", layer % 2 ? "BF16" : "F32", {layout.gdnValueHeads}});
       bfloat16(gdn + "norm.weight", {layout.gdnHeadDimension});
       quantized(gdn + "out_proj", hidden, layout.attentionWidth);
     }

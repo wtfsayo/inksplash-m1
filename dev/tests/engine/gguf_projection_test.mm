@@ -45,6 +45,7 @@
 #include "ops/KernelCalibration.hpp"
 #include "ops/KernelSelection.hpp"
 #include "ops/Linear.hpp"
+#include "ops/ManifoldHyperConnection.hpp"
 
 #include <dispatch/dispatch.h>
 
@@ -856,7 +857,7 @@ void oneGateUpPass(MetalBackend &backend, const Linear &linear, bool spread) {
 // Gate/up in one pass on Apple7/8's register tile (LinearConfig::oneGateUpPass with fp32Table): every format it takes
 // at [768, 2048], 1-4 lanes, and Q4_K and MLX 4-bit at the 27B's [17408, 5120], 1 and 4 lanes, at every K split the
 // tile takes, bitwise the gate and up passes, whatever the partials held before. `linear` is Apple7/8's.
-void registerOneGateUpPass(MetalBackend &backend, const Linear &linear) {
+void registerOneGateUpPass(MetalBackend &backend, const Linear &linear, bool affine56 = false) {
   uint32_t mostSplits = 1;
   const auto pairs = [&](Fmt f, uint32_t N, uint32_t K, uint32_t columns, std::span<const uint32_t> lanes) {
     const Tensor g = tensor(backend, f, N, K), u = tensor(backend, f, N, K);
@@ -881,6 +882,13 @@ void registerOneGateUpPass(MetalBackend &backend, const Linear &linear) {
     }
   };
   constexpr uint32_t kAllLanes[] = {1, 2, 3, 4}, kEndLanes[] = {1, kMaximumLanes};
+  if (affine56) {
+    for (const Fmt f : {Fmt(GGUF_FMT_AF5G64), Fmt(GGUF_FMT_AF5G128),
+                        Fmt(GGUF_FMT_AF6G64), Fmt(GGUF_FMT_AF6G128)})
+      pairs(f, 128, 1024, 128 + kPadding, kAllLanes);
+    section("register one-pass affine 5/6-bit gate/up: 1-4 lanes, S 1-4, bitwise the two passes");
+    return;
+  }
   const std::vector<Fmt> formats = tileFormats(LinearTile::GgufRegister);
   for (const Fmt f : formats) pairs(f, 768, decodeInputs(false), 768 + kPadding, kAllLanes);
   for (const Fmt f : {Q4K, Fmt(GGUF_FMT_AF4G64)}) pairs(f, 17408, 5120, 17408, kEndLanes);
@@ -888,6 +896,44 @@ void registerOneGateUpPass(MetalBackend &backend, const Linear &linear) {
           std::to_string(decodeInputs(false)) + ", 1-4 lanes, and Q4_K and MLX 4-bit at 17408x5120, 1 and 4 lanes, S 1-" +
           std::to_string(mostSplits) + ", bitwise the two passes");
 }
+void manifoldEpilogue(MetalBackend &backend, const Linear &linear) {
+  constexpr uint32_t N = 128, K = 1024, S = 2;
+  for (const Fmt format : {Fmt(GGUF_FMT_AF6G64), Fmt(GGUF_FMT_AF8G64)}) {
+    const Tensor weights = tensor(backend, format, N, K);
+    const Projection p = projection({&weights}, N);
+    for (uint32_t rows : {1u, 7u, 8u, 9u, 16u}) {
+      for (uint32_t splits : {1u, 2u, 4u}) {
+        const LinearWorkload work{{N, K}, rows, LinearEpilogue::None};
+        const LinearPlan plan = Linear::plan(work, config(LinearTile::GgufRegister, splits), FloatOutput::BFloat16);
+        const auto input = storageRows(activations(Inputs::Dense, rows, K), K, rows, plan.storageRows());
+        const Scratch plainScratch(backend, plan.scratchSize()), fusedScratch(backend, plan.scratchSize());
+        const Operands plain(backend, plan, input, {}), fused(backend, plan, input, {});
+        Guarded a(backend, uint64_t{rows} * S * N * 4, 0), b(backend, uint64_t{rows} * S * N * 4, 0);
+        Guarded coeff(backend, uint64_t{rows} * (S + S * S) * 4, 0);
+        std::uniform_real_distribution<float> random(-2.0f, 2.0f);
+        auto *av = static_cast<float *>(a.view.contents()), *bv = static_cast<float *>(b.view.contents());
+        for (uint64_t i = 0; i < uint64_t{rows} * S * N; ++i) av[i] = bv[i] = random(rng);
+        auto *cv = static_cast<float *>(coeff.view.contents());
+        for (uint64_t i = 0; i < uint64_t{rows} * (S + S * S); ++i) cv[i] = random(rng);
+        CommandGraph graph;
+        (void)linear.add(graph, plain.bindings(plan, plainScratch), p, plan);
+        ManifoldHyperConnection::addMerge(graph, a.view, plain.output.view, coeff.view, {N, S, 20}, rows);
+        LinearBuffers buffers = fused.bindings(plan, fusedScratch);
+        buffers.manifoldStreams = b.view;
+        buffers.manifoldCoefficients = coeff.view;
+        buffers.manifoldStreamCount = S;
+        (void)linear.add(graph, buffers, p, plan);
+        (void)backend.submitCommandAsync(graph.dispatches()).wait();
+        if (std::memcmp(a.view.contents(), b.view.contents(), a.bytes) || !a.intact() || !b.intact() ||
+            !coeff.intact() || !plainScratch.intact() || !fusedScratch.intact())
+          fail(std::string(fmtName(format)) + " manifold rows " + std::to_string(rows) +
+               " splits " + std::to_string(splits));
+      }
+    }
+  }
+  section("manifold projection epilogue matches separate merge bitwise");
+}
+
 
 // ---------------------------------------------------------------- prefill
 // 168- and 136-row chunks on the 128-row tiles: the second tile holds 40 or 8 rows, so its last two or three 32-row
@@ -2044,8 +2090,9 @@ void gatherExtents(MetalBackend &backend) {
 
 int main(int argc, char **argv) {
   @autoreleasepool {
-    if (argc != 2) {
-      std::cerr << "usage: gguf-projection <production-and-test.metallib>\n";
+    if (argc != 2 && !(argc == 3 && (std::string(argv[2]) == "--af8-f32" ||
+                                     std::string(argv[2]) == "--af6-f32" || std::string(argv[2]) == "--mhc"))) {
+      std::cerr << "usage: gguf-projection <production-and-test.metallib> [--af8-f32|--af6-f32|--mhc]\n";
       return 2;
     }
     try {
@@ -2053,6 +2100,28 @@ int main(int argc, char **argv) {
       const Linear linear(backend.capabilities(), Int8Activations::On);
       fp32RegisterTable = backend.capabilities().appleGpuFamily < 9;
       if (fp32RegisterTable) stagedLanes = splash::ops::kMaximumMmaStagedRows / kLaneRows;
+      if (argc == 3) {
+        DeviceCapabilities apple7 = backend.capabilities();
+        apple7.appleGpuFamily = 7;
+        const Linear m1(apple7, Int8Activations::On);
+        fp32RegisterTable = true;
+        if (std::string(argv[2]) == "--mhc") {
+          manifoldEpilogue(backend, m1);
+          return failures ? 1 : 0;
+        }
+        if (std::string(argv[2]) == "--af6-f32") {
+          decodeTile(backend, m1, LinearTile::GgufRegister, false, 1024,
+                     {Fmt(GGUF_FMT_AF5G32), Fmt(GGUF_FMT_AF5G64), Fmt(GGUF_FMT_AF5G128),
+                      Fmt(GGUF_FMT_AF6G32), Fmt(GGUF_FMT_AF6G64), Fmt(GGUF_FMT_AF6G128)});
+          registerOneGateUpPass(backend, m1, true);
+          std::cout << "gguf-projection af6-f32: " << (failures ? "FAIL" : "PASS") << '\n';
+          return failures ? 1 : 0;
+        }
+        decodeTile(backend, m1, LinearTile::GgufRegister, false, 256,
+                   {Fmt(GGUF_FMT_AF8G32), Fmt(GGUF_FMT_AF8G64), Fmt(GGUF_FMT_AF8G128)});
+        std::cout << "gguf-projection af8-f32: " << (failures ? "FAIL" : "PASS") << '\n';
+        return failures ? 1 : 0;
+      }
       // Apple7/8 run the staged tiles' dispatches on their MMA kernels and the register tile's on its F32 instances.
       for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged}) {
         decodeTile(backend, linear, tile, false, decodeInputs(false), tileFormats(tile));

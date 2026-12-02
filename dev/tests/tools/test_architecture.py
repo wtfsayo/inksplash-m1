@@ -715,6 +715,15 @@ class ArchitectureTests(unittest.TestCase):
             {"gemma", "opal", "dflash"},
         )
 
+    def test_family_words_exclude_engine_loop(self):
+        words = check_architecture.family_words(
+            [("SenseNova-Loop-9B", "sensenova/SenseNova-Loop-9B-DFlash2")],
+            ("model/SenseNovaLoop.hpp", "model/Inkling.hpp"),
+        )
+        self.assertIn("sense", words)
+        self.assertIn("nova", words)
+        self.assertNotIn("loop", words)
+
     def test_engine_policy_names_no_model_mechanism(self):
         name = "runtime/engine/Engine.cpp"
         for text, identifier in (

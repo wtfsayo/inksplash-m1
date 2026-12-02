@@ -68,17 +68,35 @@ void tableMatchesPreparation(MetalBackend &backend, LinearInput layout, uint32_t
   const uint64_t tableSize = tableBytes(width, rows, layout), sumsSize = tableSumsBytes(layout, width, rows);
   MetalBuffer output = poisoned(backend, rowBytes), plain = poisoned(backend, rowBytes),
               table = poisoned(backend, tableSize), sums = poisoned(backend, sumsSize),
-              referenceTable = poisoned(backend, tableSize), referenceSums = poisoned(backend, sumsSize);
+              referenceTable = poisoned(backend, tableSize), referenceSums = poisoned(backend, sumsSize),
+              original = poisoned(backend, rowBytes), originalTable = poisoned(backend, tableSize),
+              originalSums = poisoned(backend, sumsSize), only = poisoned(backend, rowBytes),
+              onlyTable = poisoned(backend, tableSize), onlySums = poisoned(backend, sumsSize);
   CommandGraph graph;
   const PreparedInput prepared =
       Normalization::addRms(graph, input, norm, output, width, rows, {table, sums, {}, {}}, layout);
   (void)Normalization::addRms(graph, input, norm, plain, width, rows);
   addReferencePreparation(graph, layout, output, referenceTable, referenceSums, width, rows / GGUF_TABLE16_ROWS);
+  if (layout == LinearInput::Table16F && width == 4096 && float32) {
+    graph.add("norm_rms_table16f_decode_f32", {input, norm.buffer, original, originalTable, originalSums},
+              width, {rows, 1, 1});
+    (void)Normalization::addRms(graph, input, norm, only, width, rows, {onlyTable, onlySums, {}, {}}, layout, true);
+  }
   (void)backend.submitCommandAsync(graph.dispatches()).wait();
   require(prepared.layout == layout && prepared.source.sameView(output), what + " did not report its table");
   require(!std::memcmp(output.contents(), plain.contents(), rowBytes), what + ": rows differ from the plain norm's");
   require(!std::memcmp(table.contents(), referenceTable.contents(), tableSize), what + ": table mismatch");
   require(!std::memcmp(sums.contents(), referenceSums.contents(), sumsSize), what + ": sums mismatch");
+  if (layout == LinearInput::Table16F && width == 4096 && float32) {
+    require(!std::memcmp(output.contents(), original.contents(), rowBytes), what + ": original rows mismatch");
+    require(!std::memcmp(table.contents(), originalTable.contents(), tableSize), what + ": original table mismatch");
+    require(!std::memcmp(sums.contents(), originalSums.contents(), sumsSize), what + ": original sums mismatch");
+    require(!std::memcmp(table.contents(), onlyTable.contents(), tableSize), what + ": table-only mismatch");
+    require(!std::memcmp(sums.contents(), onlySums.contents(), sumsSize), what + ": table-only sums mismatch");
+    const auto *bytes = static_cast<const uint8_t *>(only.contents());
+    for (uint64_t i = 0; i < rowBytes; ++i)
+      require(bytes[i] == 0xA5, what + ": table-only wrote rows");
+  }
 }
 
 } // namespace
@@ -89,7 +107,7 @@ int main(int argc, char **argv) {
       throw std::invalid_argument("usage: norm-table METALLIB");
     MetalBackend backend(argv[1]);
     for (const LinearInput layout : {LinearInput::Table16, LinearInput::Table16F})
-      for (const uint32_t width : {1024U, 2048U, 2560U, 5120U, 6144U, 17408U})
+      for (const uint32_t width : {1024U, 2048U, 2560U, 4096U, 5120U, 6144U, 17408U})
         for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
           for (const bool float32 : {false, true})
             for (const float scale : {1.0F, 300.0F, 1e-3F})

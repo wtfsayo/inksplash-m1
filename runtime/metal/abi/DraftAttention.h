@@ -13,9 +13,11 @@
 // dimensions, so a q|k|v row holds 6144 values and an attention row 4096.
 // The attention core runs a KV head's four query heads over the eight query
 // rows together, as 32 attention rows.
+#ifndef SPLASH_DRAFT_QUERY_HEADS
 #define SPLASH_DRAFT_QUERY_HEADS 32u
 #define SPLASH_DRAFT_KV_HEADS 8u
 #define SPLASH_DRAFT_HEAD_DIMENSION 128u
+#endif
 #define SPLASH_DRAFT_ATTENTION_WIDTH                                           \
   (SPLASH_DRAFT_QUERY_HEADS * SPLASH_DRAFT_HEAD_DIMENSION)
 #define SPLASH_DRAFT_QKV_WIDTH                                                 \

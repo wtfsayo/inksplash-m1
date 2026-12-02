@@ -239,9 +239,11 @@ metal::MetalBuffer Qwen4ExpTarget::addPrefillEnd(PrefillStep &step) const {
                {.input = d->finalHidden, .output = d->logits, .scratch = step.buffers.linearScratch,
                 .prepared = addMix(step, weights_.finalHyper, d->finalHidden, &head)},
                head, linear.plan(head, step.rows));
+    addDraftCapture(step, geometry_.layers, d->finalHidden);
     return d->finalHidden;
   }
   addMix(step, weights_.finalHyper, step.buffers.hidden[1]);
+  addDraftCapture(step, geometry_.layers, step.buffers.hidden[1]);
   return step.buffers.hidden[1];
 }
 

@@ -55,7 +55,7 @@ GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &i
   planned_->images =
       gguf::planImages(planned_->source.file(), architecture, geometry,
                        {.streamExperts = experts.memoryBytes != 0, .streamTable = table.cacheBytes != 0});
-  planned_->layers = geometry.layers;
+  planned_->layers = geometry.weightLayers();
   planned_->firstMoeLayer = geometry.leadingDenseLayers;
   planned_->table = table;
   planned_->experts = experts;

@@ -1,0 +1,16 @@
+#define SPLASH_DRAFT_QUERY_HEADS 16u
+#define SPLASH_DRAFT_KV_HEADS 4u
+#define SPLASH_DRAFT_HEAD_DIMENSION 256u
+#define SPLASH_DRAFT_SPLITS SPLASH_DRAFT_ATTENTION_SPLITS_D256
+#define draft_conv_phase draft_conv_phase_d256
+#define draft_qkv_prepare_phase draft_qkv_prepare_phase_d256
+#define draft_context_kv_phase draft_context_kv_phase_d256
+#define draft_attention_split_phase draft_attention_split_phase_d256
+#define draft_attention_reduce_phase draft_attention_reduce_phase_d256
+#define draft_context_kv_commit draft_context_kv_commit_d256
+#define draft_context_window_commit draft_context_window_commit_d256
+#define draft_conv draft_conv_d256
+#define draft_attention_qkv draft_attention_qkv_d256
+#define draft_attention_bf16_split draft_attention_bf16_split_d256
+#define draft_attention_bf16_reduce draft_attention_bf16_reduce_d256
+#include "draft.metal"

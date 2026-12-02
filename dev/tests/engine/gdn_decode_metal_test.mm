@@ -217,8 +217,10 @@ struct Fixture final {
     for (uint32_t head = 0; head < shape.valueHeads; ++head)
       static_cast<float *>(decayWeights.contents())[head] =
           -std::exp(random.unit() * 1.5F);
-    timeBias = alloc(uint64_t{shape.valueHeads} * 2, "gdn time bias");
-    fill(timeBias, 0.5F);
+    timeBias = alloc(uint64_t{shape.valueHeads} * 4, "gdn time bias");
+    for (uint32_t head = 0; head < shape.valueHeads; ++head)
+      static_cast<float *>(timeBias.contents())[head] = head % 2 ? random.unit() * 0.5F
+                                                                 : bf16ToFloat(floatToBf16(random.unit() * 0.5F));
     hidden = alloc(uint64_t{kMaxLanes} * kRows * shape.valueHeads * kHeadDim * 2,
                    "gdn hidden");
     tape = alloc(2 * kMaxLanes * kLayers * tapeBytes, "gdn tape");
@@ -441,7 +443,7 @@ void checkGates(const Fixture &fixture, const StepInputs &step, uint32_t layer, 
   const auto *decayWeights =
       static_cast<const float *>(fixture.decayWeights.contents());
   const auto *timeBias =
-      static_cast<const uint16_t *>(fixture.timeBias.contents());
+      static_cast<const float *>(fixture.timeBias.contents());
   for (uint32_t token = 0; token < kRows; ++token) {
     const uint16_t *packed = step.packed.data() + token * shape.packedWidth;
     const float *decay = fixture.tapeDecay(slot, layer, token);
@@ -451,7 +453,7 @@ void checkGates(const Fixture &fixture, const StepInputs &step, uint32_t layer, 
       require(closeBfloat(beta[head], sigmoid(b), 2.0, 1e-6),
               where + ": beta mismatch");
       const double x = roundBfloat(double(bf16ToFloat(packed[aOffset + head])) +
-                                   bf16ToFloat(timeBias[head]));
+                                   timeBias[head]);
       const double softplus =
           std::max(x, 0.0) + std::log1p(std::exp(-std::fabs(x)));
       // The kernel rounds softplus to bf16 with fast transcendentals, so a
@@ -968,7 +970,7 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, LinearInput lay
            {&GdnDecodeBuffers::convolutionWeights, uint64_t{shape.convolutionDimension} * kTaps * 2, 2,
             "GDN convolution weight"},
            {&GdnDecodeBuffers::decayWeights, uint64_t{shape.valueHeads} * 4, 4, "GDN decay weight"},
-           {&GdnDecodeBuffers::timeBias, uint64_t{shape.valueHeads} * 2, 2, "GDN time bias"},
+           {&GdnDecodeBuffers::timeBias, uint64_t{shape.valueHeads} * 4, 4, "GDN time bias"},
            {&GdnDecodeBuffers::tape, fixture.slot(lanes - 1, 1) + kLayers * fixture.tapeBytes, 2, "GDN tape"},
            {&GdnDecodeBuffers::hidden, rows * width * 2, 2, "GDN hidden"},
            {&GdnDecodeBuffers::tree, rows * sizeof(TreeRow), sizeof(TreeRow), "GDN tree rows"},
@@ -2147,9 +2149,19 @@ void bfloatState(MetalBackend &backend, const GdnShape &shape, uint32_t lanes, b
 
 int main(int argc, char **argv) {
   try {
-    if (argc != 2)
-      throw std::invalid_argument("usage: gdn-decode METALLIB");
+    if (argc != 2 && (argc != 3 || std::string(argv[2]) != "time-bias"))
+      throw std::invalid_argument("usage: gdn-decode METALLIB [time-bias]");
     MetalBackend backend(argv[1]);
+    if (argc == 3) {
+      for (const GdnShape &shape : kShapes)
+        for (bool float32 : familyNorms(shape)) {
+          bufferExtents(backend, shape, LinearInput::Table16, float32, 1);
+          runDecode(backend, shape, 1, float32);
+          gateMatchesPrefill(backend, shape, float32, GdnHeadOrder::Grouped);
+        }
+      std::cout << "gdn_decode_metal_test: time-bias PASS\n";
+      return 0;
+    }
     rejectsInvalid(backend);
     for (const GdnShape &shape : kShapes)
       for (const uint32_t lanes : {1U, kMaxLanes})

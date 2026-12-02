@@ -18,14 +18,17 @@ PreparedInput Normalization::addRms(metal::CommandGraph &graph,
                                     const NormWeights &weight,
                                     metal::MetalBuffer output, uint32_t width,
                                     uint32_t rows, LinearScratch scratch,
-                                    LinearInput layout) {
+                                    LinearInput layout, bool tableOnly) {
   const uint64_t bytes = uint64_t{rows} * width * 2;
   requireBytes(input, bytes, "norm input");
   requireBytes(output, bytes, "norm output");
   if (layout != LinearInput::Plain) {
     requireTableScratch(scratch, layout, width, rows);
-    graph.add(normKernel(std::string("norm_rms") + tableSuffix(layout) + "_decode", weight, width),
-              {input, weight.buffer, output, scratch.input, scratch.sums}, width, {rows, 1, 1});
+    const std::string kernel = width == 4096 && layout == LinearInput::Table16F && weight.float32
+                                   ? normKernel(tableOnly ? "norm_rms_table16f_4096_only_decode"
+                                                          : "norm_rms_table16f_4096_decode", weight, width)
+                                   : normKernel(std::string("norm_rms") + tableSuffix(layout) + "_decode", weight, width);
+    graph.add(kernel, {input, weight.buffer, output, scratch.input, scratch.sums}, width, {rows, 1, 1});
     return {std::move(output), layout};
   }
   if (rows <= SPLASH_STAGED_NORM_ROWS && width <= SPLASH_STAGED_NORM_WIDTH && width % 4 == 0)

@@ -86,6 +86,7 @@ FAMILIES = (
     ),
     # It has no vision tower.
     ModelFamily("Flint", "incoai/Flint-DFlash2", FLINT, FLINT_SAMPLING, vision=False),
+    ModelFamily("SenseNova-Loop-9B", "sensenova/SenseNova-Loop-9B-DFlash2", QWEN, QWEN_SAMPLING, vision=False),
 )
 
 

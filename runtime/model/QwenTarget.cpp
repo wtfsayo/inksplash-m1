@@ -191,7 +191,7 @@ void QwenTarget::planOutputRows(PrefillStep &step, uint32_t index) const {
   step.readRows.clear();
   // A decode step reads every row's logits.
   if (step.decode || index + 1 != geometry_.layers || !geometry_.isFullAttentionLayer(index) ||
-      geometry_.captureSlot(index) || step.sequences.size() == step.rows)
+      geometry_.captureSlot(index) || geometry_.captureSlot(geometry_.layers) || step.sequences.size() == step.rows)
     return;
   for (const QwenTargetPrefillSequence &sequence : step.sequences)
     step.readRows.push_back(sequence.rowBegin + sequence.rows - 1);
@@ -259,7 +259,8 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
   }
   linear.add(step.graph,
              {.input = b.gdnHidden, .output = std::move(output.rows), .residual = std::move(output.residual),
-              .scratch = b.linearScratch, .prepared = std::move(hidden)},
+              .scratch = b.linearScratch, .prepared = std::move(hidden), .manifoldStreams = output.manifoldStreams,
+              .manifoldCoefficients = output.manifoldCoefficients, .manifoldStreamCount = output.manifoldStreamCount},
              mixer.outputProjection, outputPlan);
 }
 
@@ -351,7 +352,8 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   }
   linear.add(step.graph,
              {.input = b.attentionHidden, .output = std::move(output.rows), .residual = std::move(residual),
-              .scratch = b.linearScratch, .prepared = hidden},
+              .scratch = b.linearScratch, .prepared = hidden, .manifoldStreams = output.manifoldStreams,
+              .manifoldCoefficients = output.manifoldCoefficients, .manifoldStreamCount = output.manifoldStreamCount},
              mixer.outputProjection, outputPlan);
 }
 
@@ -411,6 +413,17 @@ void QwenTarget::addCapture(metal::CommandGraph &graph, uint32_t slot, metal::Me
     throw std::logic_error("Qwen target capture slot past the captured hidden rows");
   ops::RowCopy::add(graph, std::move(output), {sourceRow, width, 0}, std::move(captured),
                     {destinationRow, capturedWidth, slot * width}, rows, width);
+}
+
+void QwenTarget::addDraftCapture(const PrefillStep &step, uint32_t index, const metal::MetalBuffer &output) const {
+  if (step.decode) {
+    if (const auto slot = geometry_.captureSlot(index))
+      addCapture(step.graph, *slot, output, 0, step.decode->capturedTargetHidden, 0, step.rows);
+  } else {
+    forEachPrefillCapture(step, index, [&](uint32_t slot, uint32_t source, uint32_t destination, uint32_t rows) {
+      addCapture(step.graph, slot, output, source, step.buffers.captured, destination, rows);
+    });
+  }
 }
 
 namespace {
@@ -488,23 +501,21 @@ private:
     if (const ops::BlockMoeWeights *ffn = moe(index)) ops::MoE::addRouted(step.graph, step.ffn, *ffn, *step.moe);
     addReadRows(step, b.hidden[index & 1], b.hidden[(index & 1) ^ 1]);
     if (step.aneFfn && geometry_.captureSlot(index)) step.aneFfn->settle(step.graph, &b);
-    // The draft reads a decode step's every row of the layers it captures.
-    if (step.decode) {
-      if (const auto slot = geometry_.captureSlot(index))
-        addCapture(step.graph, *slot, b.hidden[(index & 1) ^ 1], 0, step.decode->capturedTargetHidden, 0, step.rows);
-      return;
-    }
-    forEachPrefillCapture(step, index, [&](uint32_t slot, uint32_t source, uint32_t destination, uint32_t rows) {
-      addCapture(step.graph, slot, b.hidden[(index & 1) ^ 1], source, b.captured, destination, rows);
-    });
+    addDraftCapture(step, index, b.hidden[(index & 1) ^ 1]);
   }
   // A decode step's head reads every row's final norm.
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const {
     if (step.aneFfn) step.aneFfn->settle(step.graph, &step.buffers);
     const metal::MetalBuffer hidden = step.buffers.hidden[geometry_.layers & 1];
-    if (const QwenTargetDecodeBuffers *d = step.decode)
+    if (const QwenTargetDecodeBuffers *d = step.decode) {
       addNormalizedHead(step.graph, weights_.finalNorm, hidden, d->finalHidden, d->logits, step.rows,
                         step.buffers.linearScratch);
+      addDraftCapture(step, geometry_.layers, d->finalHidden);
+    } else if (geometry_.captureSlot(geometry_.layers)) {
+      ops::Normalization::addRms(step.graph, hidden, weights_.finalNorm, step.buffers.normalized,
+                                 geometry_.hiddenSize, step.rows);
+      addDraftCapture(step, geometry_.layers, step.buffers.normalized);
+    }
     return hidden;
   }
 

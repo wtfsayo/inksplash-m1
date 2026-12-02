@@ -118,7 +118,7 @@ struct RuntimeGeometry final {
                                   ? DraftLayout{std::get<DFlashDraftWeights>(model.draft).layout}
                                   : model.descriptor.draft;
     return from(model.descriptor, draft,
-                std::visit([&](const auto &weights) { return qwenTargetGeometry(weights, draftTargetLayerIds(draft)); },
+                std::visit([&](const auto &weights) { return targetGeometryForDraft(weights, draft); },
                            model.target),
                 kvFormat, stateFormat, parts);
   }

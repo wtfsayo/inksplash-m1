@@ -167,7 +167,7 @@ struct GgufDecodeParams {
   uint32_t splits;      // K partitions; 1 = no cross-threadgroup reduction
   uint32_t out_stride;  // columns of a destination row
   uint32_t out_offset;  // first destination column of the tensor
-  uint32_t spread;      // staged tile: 1 = each column tile starts its K walk at its own step, 0 = lockstep
+  uint32_t spread;      // staged tile: walk mode; register manifold epilogue: (live rows << 3) | streams
 };
 static_assert(sizeof(GgufDecodeParams) == 20, "GGUF decode parameters are 20 bytes on both sides");
 

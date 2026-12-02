@@ -238,4 +238,44 @@ NORM_RMS_TABLE(norm_rms_table16_decode, gguf_sg::Table16, bfloat)
 NORM_RMS_TABLE(norm_rms_table16_decode_f32, gguf_sg::Table16, float)
 NORM_RMS_TABLE(norm_rms_table16f_decode, gguf_sg::Table16F, bfloat)
 NORM_RMS_TABLE(norm_rms_table16f_decode_f32, gguf_sg::Table16F, float)
+// Stage the 4096-value row once so reduction and Table16F share its loads;
+// the Apple7 latency change is <measured on M1 Max>.
+template <bool TableOnly>
+inline void norm_rms_table16f_4096(device const bfloat4 *input, device const float *weight,
+    device bfloat *output, device float *table, device float *sums, uint width,
+    uint row, uint tid, uint lane, uint sg, threadgroup bfloat4 *stage,
+    threadgroup float *reductions) {
+#pragma clang fp reassociate(off)
+  for (uint i = tid; i < 1024; i += 256)
+    stage[i] = input[ulong(row) * 1024 + i];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup const bfloat *values = reinterpret_cast<threadgroup const bfloat *>(stage);
+  const float sum = row_squares(values, width, tid);
+  const float inverse = rms_inverse_of_sums(sum, width, reductions, tid, lane, sg);
+  for (uint j = 0; j < 8; ++j) {
+    const uint span = sg + 8 * j, k = span * 64 + lane * 2;
+    const bfloat a = bfloat((float(values[k]) * inverse) * weight[k]);
+    const bfloat b = bfloat((float(values[k + 1]) * inverse) * weight[k + 1]);
+    if (!TableOnly) {
+      output[ulong(row) * width + k] = a;
+      output[ulong(row) * width + k + 1] = b;
+    }
+    gguf_sg::Table16F::write(table + ulong(row / 8) * width * 8,
+        sums + ulong(row / 8) * gguf_sg::Table16F::sums_per_tile(width),
+        width, span, row % 8, lane, a, b);
+  }
+}
+#define NORM_TABLE16F_4096(Name, Only) \
+  kernel void Name(device const bfloat4 *input [[buffer(0)]], device const float *weight [[buffer(1)]], \
+      device bfloat *output [[buffer(2)]], device float *table [[buffer(3)]], device float *sums [[buffer(4)]], \
+      constant uint &width [[buffer(5)]], uint row [[threadgroup_position_in_grid]], \
+      uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
+      uint sg [[simdgroup_index_in_threadgroup]]) { \
+    threadgroup bfloat4 stage[1024]; \
+    threadgroup float reductions[8]; \
+    norm_rms_table16f_4096<Only>(input, weight, output, table, sums, width, row, tid, lane, sg, stage, reductions); \
+  }
+NORM_TABLE16F_4096(norm_rms_table16f_4096_decode_f32, false)
+NORM_TABLE16F_4096(norm_rms_table16f_4096_only_decode_f32, true)
+#undef NORM_TABLE16F_4096
 #undef NORM_RMS_TABLE

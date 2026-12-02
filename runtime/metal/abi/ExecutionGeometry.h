@@ -45,6 +45,9 @@
 // current rows. Fixed rather than derived from the GPU so the combine order,
 // and with it the rounding, is the same on every machine and lane count.
 #define SPLASH_DRAFT_ATTENTION_SPLITS 4u
+// A 256-wide head's draft (SenseNova-Loop's: 4 KV heads, twice the head width) deals its ring to 16 groups: at
+// 4 its 16 groups of 4 KV heads took 376 us a layer of a decode cycle on an M1 Max.
+#define SPLASH_DRAFT_ATTENTION_SPLITS_D256 16u
 #define SPLASH_TARGET_SAMPLING_SHARDS 16u
 // Threads of each group that selects a sampled row over the whole
 // vocabulary (decode_sample_vocabulary*); a bracket of at most this many

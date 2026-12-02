@@ -7,11 +7,9 @@
 // grouped, as all keep them. Every quantized tensor keeps the format its
 // tensors hold: MLX affine (metal/abi/QuantFormat.h), mxfp4 or nvfp4 as MLX
 // infers it, or NVFP4 or FP8 as the other two store them: projections and
-// experts as planes, a quantized token table as native rows. An unquantized
-// token table is copied as its bf16 rows. Norms are bf16 as MLX stores
-// them, or the F32 1 + w of the w transformers stores; the convolution and
-// dt_bias are copied as stored, and the GDN decay is
-// float(-exp(double(A_log))). The MoE router keeps the format it is stored
+// token table is copied as its bf16 rows. Norms are bf16 or converted to
+// F32 multipliers. The convolution is copied as stored, GDN time bias is F32,
+// and the GDN decay is float(-exp(double(A_log))). The MoE router keeps the format it is stored
 // in, as native rows when quantized, which the float projection decodes; the
 // shared-expert gate, which the MoE selection reads in F32, becomes the F32
 // values of its quantization (or of its bf16 weights), and so do GDN alpha
@@ -36,16 +34,13 @@ namespace splash::model::safetensors {
 inline constexpr std::string_view kMlxAffineFormats = "affine 2, 3, 4, 5, 6 or 8 bits in groups of 32, 64 or 128";
 inline constexpr std::string_view kMlxFloatFormats = "mxfp4 or nvfp4";
 
-// The names a checkpoint's language-model modules take: MLX's (mlx-lm,
-// mlx-vlm: language_model.model.*, the routed experts stacked under
-// mlp.switch_mlp), or transformers' (as NVIDIA's Model Optimizer keeps them:
-// model.language_model.*, lm_head, each routed expert a module mlp.experts.<e>
-// of its own), whose RMSNorm weights are stored 1 below the weights the norm
-// multiplies by, but the GDN's gated norm's.
-enum class ModuleNames : uint8_t { Mlx, Transformers };
+// MLX-VLM uses language_model.model.* and mlx-lm can use flat model.* names;
+// both stack routed experts under mlp.switch_mlp. Transformers checkpoints
+// (including NVIDIA Model Optimizer) use model.language_model.*, lm_head and
+// separate mlp.experts.<e> modules.
+enum class ModuleNames : uint8_t { Mlx, MlxLm, Transformers };
 
-// The names the checkpoint's tensors take: transformers' when it holds
-// lm_head.weight (or compressed-tensors' NVFP4 lm_head.weight_packed).
+// Detect the naming convention from the token table and the logits head.
 [[nodiscard]] ModuleNames moduleNames(const SafetensorsCheckpoint &checkpoint);
 
 // Whether the images hold the norms as F32, as they hold a checkpoint's of

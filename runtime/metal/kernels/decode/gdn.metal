@@ -142,7 +142,7 @@ inline void gdn_decode_prologue(
     device const bfloat *packed, device const bfloat *conv_weights,
     GdnConvHistory history, uint pending_path, device bfloat *conv_state_out,
     GdnTape pending_tape, GdnTape step_tape, device const SplashTreeRow *tree,
-    uint rows, device const float *a_scale, device const bfloat *dt_bias,
+    uint rows, device const float *a_scale, device const float *dt_bias,
     threadgroup GdnDecodeShared<HeadDim, Rows> &shared, uint value_head, uint lane,
     uint simd_group) {
   constexpr uint Taps = SPLASH_GDN_CONVOLUTION_TAPS;
@@ -534,7 +534,7 @@ inline void gdn_decode_batch_phase(
     device const uchar *current2, device const uchar *current3,
     device uchar *next0, device uchar *next1, device uchar *next2,
     device uchar *next3, device uchar *tape, device const float *a_scale,
-    device const bfloat *dt_bias,
+    device const float *dt_bias,
     device const W *gdn_norm_weight, device bfloat *gdn_hidden,
     device const SplashTreeRow *tree,
     device const SplashLaneRows *lane_rows, constant GDNDecodeBatchParams &params,
@@ -715,7 +715,7 @@ template <class Layout> constexpr uint gdn_rows_in_flight() {
     device uchar *next0 [[buffer(6)]], device uchar *next1 [[buffer(7)]], \
     device uchar *next2 [[buffer(8)]], device uchar *next3 [[buffer(9)]], \
     device uchar *tape [[buffer(10)]], device const float *a_scale [[buffer(11)]], \
-    device const bfloat *dt_bias [[buffer(12)]], device const W *gdn_norm_weight [[buffer(13)]], \
+    device const float *dt_bias [[buffer(12)]], device const W *gdn_norm_weight [[buffer(13)]], \
     device bfloat *gdn_hidden [[buffer(14)]], device const SplashTreeRow *tree [[buffer(15)]], \
     device const SplashLaneRows *lane_rows [[buffer(16)]]
 #define GDN_DECODE_THREADS \

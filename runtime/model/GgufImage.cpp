@@ -199,6 +199,36 @@ public:
     image_.repack(std::move(repack));
   }
 
+  void quantizedParts(const std::string &name, uint64_t totalRows, uint64_t columns,
+                      std::initializer_list<std::pair<uint64_t, RowOrder>> parts, bool fused) {
+    const GgufTensor *tensor = find(name, quantizedType);
+    if (!tensor) return;
+    if (tensor->rows() != totalRows || tensor->columns() != columns)
+      throw GgufError("unexpected shape for " + name);
+    const uint32_t format = imageFormat(*tensor);
+    const uint64_t rowBytes = ggufRowBytes(kQuantFormats[format], columns);
+    uint64_t first = 0;
+    std::vector<TensorRows> sources;
+    for (const auto &[count, order] : parts) {
+      TensorRows source = tensorRows(*tensor, totalRows, rowBytes, order);
+      source.rows = count;
+      source.first = first;
+      first += count;
+      if (fused) sources.push_back(std::move(source));
+      else {
+        Repack repack = image_.planes(format, count, columns, name);
+        repack.sources.push_back(std::move(source));
+        image_.repack(std::move(repack));
+      }
+    }
+    if (first != totalRows) throw GgufError("invalid fused rows for " + name);
+    if (fused) {
+      Repack repack = image_.planes(format, tiledRows(totalRows), columns, name);
+      repack.sources = std::move(sources);
+      image_.repack(std::move(repack));
+    }
+  }
+
   // Rows [N, K] as quantized() repacks them, but of a BF16 or F16 tensor
   // as the Q8_0 rows the reference quantize_row_q8_0_ref writes from its
   // values, which the writer quantizes (TensorRows::ggufFloatRowBytes).
@@ -319,17 +349,24 @@ public:
                   Conversion::NarrowToBfloat16);
   }
 
-  // A per value head F32 vector in grouped head order: as stored, or as the
-  // exact bf16 values the kernels read.
-  void headVector(const std::string &name, Conversion conversion) {
+  // A per value head F32 vector in grouped head order.
+  void headVector(const std::string &name) {
     const uint32_t heads = geometry_.gdnValueHeads;
     if (const GgufTensor *tensor = floatVector(name, heads))
-      image_.copy(tensorRows(*tensor, heads, tensor->bytes / heads, grouped(0, 1)), conversion);
+      image_.copy(tensorRows(*tensor, heads, tensor->bytes / heads, grouped(0, 1)));
   }
 
   // An F32 vector the kernels read as stored (Flint's attention sinks).
   void floatValues(const std::string &name, uint64_t elements) {
     if (const GgufTensor *tensor = floatVector(name, elements)) image_.copy(tensorRows(*tensor, 1, tensor->bytes));
+  }
+
+  void rawFloatRows(const std::string &name, uint64_t rows, uint64_t columns) {
+    const GgufTensor *tensor = find(name, floatType);
+    if (!tensor) return;
+    if (tensor->rows() != rows || tensor->columns() != columns)
+      throw GgufError("unexpected shape for " + name);
+    image_.copy(tensorRows(*tensor, rows, columns * sizeof(float)));
   }
 
   // F32 vectors of `elements` values each, as stored, back to back in one
@@ -563,8 +600,8 @@ void mixerImage(Builder &b, const QwenTargetDimensions &g, const std::string &p,
     b.quantized(p + "attn_gate.weight", valueRows, g.hiddenSize, b.grouped(0, g.gdnHeadDimension));
     b.alphaBeta(p + "ssm_beta.weight", p + "ssm_alpha.weight");
     b.convolution(p + "ssm_conv1d.weight", keyRows);
-    b.headVector(p + "ssm_a", Conversion::None);
-    b.headVector(p + "ssm_dt.bias", Conversion::NarrowToBfloat16);
+    b.headVector(p + "ssm_a");
+    b.headVector(p + "ssm_dt.bias");
     b.floatNorm(p + "ssm_norm.weight", g.gdnHeadDimension);
     b.quantized(p + "ssm_out.weight", g.hiddenSize, valueRows);
   }
@@ -625,6 +662,60 @@ struct HybridGguf final {
   static void head(Builder &b, const QwenTargetDimensions &g) { b.floatNorm("output_norm.weight", g.hiddenSize); }
   static void tables(const GgufFile &, const QwenTargetDimensions &, PlanOptions, Problems &,
                      std::vector<Image> &) {}
+};
+
+struct SenseNovaGguf final {
+  static constexpr std::string_view architecture = "sensenova_loop";
+  template <class Expect, class ExpectFloat, class ExpectArray>
+  static void metadata(const Expect &expect, const ExpectFloat &expectFloat, const ExpectArray &expectArray,
+                       const QwenTargetDimensions &g) {
+    expect("loop.start", g.manifoldFirstLayer);
+    expect("loop.end", g.manifoldEndLayer);
+    expect("loop.count", 1 + (g.layers - g.weightLayers()) / (g.manifoldEndLayer - g.manifoldFirstLayer));
+    expect("mhc.start", g.manifoldFirstLayer);
+    expect("mhc.end", g.manifoldEndLayer);
+    expect("mhc.streams", g.manifoldStreams);
+    expect("mhc.iterations", 20);
+    expect("mhc.fixed_identity", 0);
+    expectFloat("mhc.pre_scale", 1);
+    expectArray("attention.recurrent_layers", [&](std::span<const double> values) {
+      if (values.size() != g.layers + 1) return false;
+      for (uint32_t i = 0; i < g.layers; ++i)
+        if (values[i] != double(!g.isFullAttentionLayer(i))) return false;
+      return values.back() == 0;
+    });
+  }
+  static void layer(Builder &b, const QwenTargetDimensions &g, uint32_t index) {
+    const uint32_t block = index < g.manifoldEndLayer ? index : index + g.layers - g.weightLayers();
+    const std::string p = prefix(block);
+    b.floatNorm(p + "attn_norm.weight", g.hiddenSize);
+    if (g.isFullAttentionLayer(index)) mixerImage(b, g, p, true);
+    else {
+      const uint32_t valueRows = g.gdnValueHeads * g.gdnHeadDimension;
+      const uint32_t keyRows = g.convolutionDimension - valueRows;
+      b.quantizedParts(p + "attn_qkv_gate.weight", g.convolutionDimension + valueRows, g.hiddenSize,
+                       {{g.convolutionDimension, b.grouped(keyRows, g.gdnHeadDimension)},
+                        {valueRows, b.grouped(0, g.gdnHeadDimension)}}, false);
+      b.quantizedParts(p + "ssm_beta_alpha.weight", 2 * g.gdnValueHeads, g.hiddenSize,
+                       {{g.gdnValueHeads, b.grouped(0, 1)}, {g.gdnValueHeads, b.grouped(0, 1)}}, true);
+      b.convolution(p + "ssm_conv1d.weight", keyRows);
+      b.headVector(p + "ssm_a");
+      b.headVector(p + "ssm_dt.bias");
+      b.floatNorm(p + "ssm_norm.weight", g.gdnHeadDimension);
+      b.quantized(p + "ssm_out.weight", g.hiddenSize, valueRows);
+    }
+    b.floatNorm(p + "post_attention_norm.weight", g.hiddenSize);
+    ffnImage(b, g, p, index);
+    if (index >= g.manifoldFirstLayer && index < g.manifoldEndLayer) {
+      const uint64_t streams = g.manifoldStreams, coefficients = 2 * streams + streams * streams;
+      for (const char *router : {"hc_attn_fn", "hc_ffn_fn"}) {
+        b.rawFloatRows(p + router + ".weight", coefficients, streams * g.hiddenSize);
+        b.floatValues(p + router + ".bias", coefficients);
+      }
+    }
+  }
+  static void head(Builder &b, const QwenTargetDimensions &g) { b.floatNorm("output_norm.weight", g.hiddenSize); }
+  static void tables(const GgufFile &, const QwenTargetDimensions &, PlanOptions, Problems &, std::vector<Image> &) {}
 };
 
 // Qwen3.8-Flash-Next's GGUFs (qwen4exp): hyper-connection mixes in place of
@@ -756,6 +847,7 @@ struct FlintGguf final {
 // by name rather than planning as the hybrid.
 template <class Use> decltype(auto) withFamily(std::string_view architecture, Use &&use) {
   if (architecture == Qwen4ExpGguf::architecture) return use(Qwen4ExpGguf{});
+  if (architecture == SenseNovaGguf::architecture) return use(SenseNovaGguf{});
   if (architecture == FlintGguf::architecture) return use(FlintGguf{});
   if (std::ranges::find(HybridGguf::architectures, architecture) == HybridGguf::architectures.end())
     throw GgufError("no GGUF family plans architecture " + std::string(architecture));
@@ -767,13 +859,13 @@ template <class Family>
 std::vector<Image> familyImages(const GgufFile &file, const QwenTargetDimensions &g, PlanOptions options) {
   Problems problems;
   std::vector<Image> images;
-  for (uint32_t index = 0; index < g.layers; ++index) {
+  for (uint32_t index = 0; index < g.weightLayers(); ++index) {
     Builder layer(file, g, problems, "layer-" + std::to_string(index) + ".bin", index,
                   g.isFullAttentionLayer(index) ? 1u : 0u, options);
     Family::layer(layer, g, index);
     images.push_back(layer.finish());
   }
-  Builder head(file, g, problems, "head.bin", g.layers, 2);
+  Builder head(file, g, problems, "head.bin", g.weightLayers(), 2);
   Family::head(head, g);
   head.quantized("output.weight", g.vocabularySize, g.hiddenSize);
   images.push_back(head.finish());
@@ -985,8 +1077,13 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
     expect("rope.dimension_count", 2ull * geometry.rotaryPairs);
   expectFloat("rope.freq_base", geometry.rotaryTheta);
   expectFloat("attention.layer_norm_rms_epsilon", SPLASH_RMS_EPSILON);
-  if (const auto scaling = metadata.stringValue(arch + ".rope.scaling.type"); scaling && *scaling != "none")
+  if (const auto scaling = metadata.stringValue(arch + ".rope.scaling.type"); geometry.configContextTokens) {
+    if (!scaling || *scaling != "yarn") mismatched += (mismatched.empty() ? "" : ", ") + std::string("rope.scaling.type (expected yarn)");
+    expectFloat("rope.scaling.factor", double(geometry.configContextTokens) / geometry.nativeContextTokens);
+    expect("rope.scaling.original_context_length", geometry.nativeContextTokens);
+  } else if (scaling && *scaling != "none") {
     mismatched += (mismatched.empty() ? "" : ", ") + std::string("rope.scaling.type ") + *scaling + " (expected none)";
+  }
   if (geometry.gdnLayerCount()) {
     expect("full_attention_interval", geometry.fullAttentionPeriod);
     expect("ssm.conv_kernel", kGdnConvolutionTaps);

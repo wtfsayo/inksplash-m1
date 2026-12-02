@@ -205,7 +205,7 @@ inline void gdn_prepare_prefill_phase(
     device const bfloat *packed, device const bfloat *conv_weights,
     device const bfloat *conv_state_in, device bfloat *conv_state_out,
     device bfloat *q, device bfloat *k, device bfloat *v,
-    device const float *a_scale, device const bfloat *dt_bias,
+    device const float *a_scale, device const float *dt_bias,
     device float *decay, device bfloat *beta,
     constant GDNPrefillParams &params, threadgroup float *reductions,
     uint task, uint thread_index, uint lane, uint simd_group) {
@@ -286,7 +286,7 @@ inline void gdn_prepare_prefill_phase(
       device bfloat *q [[buffer(4)]], device bfloat *k [[buffer(5)]],         \
       device bfloat *v [[buffer(6)]],                                         \
       device const float *a_scale [[buffer(7)]],                              \
-      device const bfloat *dt_bias [[buffer(8)]],                             \
+      device const float *dt_bias [[buffer(8)]],                              \
       device float *decay [[buffer(9)]], device bfloat *beta [[buffer(10)]],  \
       constant GDNPrefillParams &params [[buffer(11)]],                       \
       uint task [[threadgroup_position_in_grid]],                             \

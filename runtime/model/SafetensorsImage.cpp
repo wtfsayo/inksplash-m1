@@ -1,11 +1,13 @@
 #include "model/SafetensorsImage.hpp"
 
 #include "metal/abi/QuantFormat.h"
+#include "model/Bfloat16.hpp"
 #include "model/StateLayout.hpp"
 #include "model/WeightLayout.hpp"
 #include "model/WeightStore.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <initializer_list>
 #include <optional>
 #include <string_view>
@@ -21,10 +23,11 @@ using gguf::TensorRows;
 // The prefix of a checkpoint's language-model modules and its head's name,
 // by the names it takes (ModuleNames).
 std::string modelPrefix(ModuleNames names) {
+  if (names == ModuleNames::MlxLm) return "model.";
   return names == ModuleNames::Transformers ? "model.language_model." : "language_model.model.";
 }
 std::string headName(ModuleNames names) {
-  return names == ModuleNames::Transformers ? "lm_head" : "language_model.lm_head";
+  return names == ModuleNames::Mlx ? "language_model.lm_head" : "lm_head";
 }
 
 // Plans one image from the checkpoint's tensors, which must have the dtypes
@@ -32,20 +35,20 @@ std::string headName(ModuleNames names) {
 class Builder {
 public:
   Builder(const SafetensorsCheckpoint &checkpoint, const QwenTargetDimensions &geometry, ModuleNames names,
-          std::string name, uint32_t layer, uint32_t type, gguf::PlanOptions options = {})
-      : checkpoint_(checkpoint), geometry_(geometry), names_(names),
+          Conversion norms, std::string name, uint32_t layer, uint32_t type, gguf::PlanOptions options = {})
+      : checkpoint_(checkpoint), geometry_(geometry), names_(names), norms_(norms),
         image_(std::move(name), layer, type, options.streamExperts) {}
 
   // An RMSNorm's weight, which the norm kernels read (ops::NormWeights): as
   // stored (bf16) from MLX names, or the F32 1 + w of the w transformers
   // stores.
-  void norm(const std::string &name, uint64_t elements) { normWeight(name, elements, Conversion::CenteredNorm); }
+  void norm(const std::string &name, uint64_t elements) { normWeight(name, elements, norms_); }
 
   // The GDN's gated norm, whose weight both store as the norm multiplies by:
   // as stored (bf16) from MLX names, or widened to F32 as the other norms of
   // a transformers checkpoint's images are.
   void gatedNorm(const std::string &name, uint64_t elements) {
-    normWeight(name, elements, Conversion::WidenToFloat32);
+    normWeight(name, elements, norms_ == Conversion::None ? Conversion::None : Conversion::WidenToFloat32);
   }
 
   // The convolution taps of every channel, as stored: q and k channels, then
@@ -55,12 +58,17 @@ public:
   void convolution(const std::string &name) {
     const uint64_t channels = geometry_.convolutionDimension, taps = kGdnConvolutionTaps;
     stored(name + ".weight", {"BF16"},
-           names_ == ModuleNames::Mlx ? std::vector<uint64_t>{channels, taps, 1}
+           names_ != ModuleNames::Transformers ? std::vector<uint64_t>{channels, taps, 1}
                                       : std::vector<uint64_t>{channels, 1, taps});
   }
 
-  // The bf16 GDN time-step bias of every value head, as stored.
-  void timeBias(const std::string &name) { stored(name, {"BF16"}, {geometry_.gdnValueHeads}); }
+  // The F32 GDN time-step bias of every value head.
+  void timeBias(const std::string &name) {
+    const SourceTensor &tensor = require(name, {"BF16", "F32"}, {geometry_.gdnValueHeads});
+    const bool bf16 = tensor.dtype == "BF16";
+    image_.copy(rows(name, tensor, bf16 ? ggml::kBF16 : ggml::kF32, 1, tensor.bytes),
+                bf16 ? Conversion::WidenToFloat32 : Conversion::None);
+  }
 
   // The F32 GDN decay -exp(A_log) of every value head.
   void decay(const std::string &name) {
@@ -84,7 +92,7 @@ public:
   // must share a format.
   void experts(const std::string &mlp, const std::string &projection, uint64_t rows, uint64_t columns) {
     const uint64_t count = geometry_.experts;
-    if (names_ == ModuleNames::Mlx) {
+    if (names_ != ModuleNames::Transformers) {
       const std::string module = mlp + "switch_mlp." + projection;
       const std::optional<TensorRows> source = quantized(module, rows, columns, count);
       if (!source) throw WeightStoreError(module + " is unquantized; Splash loads quantized projections");
@@ -146,6 +154,11 @@ public:
     floatRows(module, rows, columns, image_.section(bytes));
   }
 
+  void rawFloat(const std::string &name, std::vector<uint64_t> shape) {
+    const SourceTensor &tensor = require(name, {"F32"}, shape);
+    image_.copy(rows(name, tensor, ggml::kF32, 1, tensor.bytes));
+  }
+
   // The token table's rows, which the embedding kernel gathers: native rows
   // of its quantized format, or its bf16 rows as stored.
   void embedding(const std::string &module) {
@@ -182,12 +195,15 @@ private:
     image_.copy(rows(name, tensor, ggml::kBF16, 1, tensor.bytes));
   }
 
-  // A norm's bf16 weight, as stored from MLX names, or converted to F32 as
-  // `transformers` says from transformers names.
-  void normWeight(const std::string &name, uint64_t elements, Conversion transformers) {
-    if (!float32Norms(names_)) return stored(name + ".weight", {"BF16"}, {elements});
-    const SourceTensor &tensor = require(name + ".weight", {"BF16"}, {elements});
-    image_.copy(rows(name + ".weight", tensor, ggml::kBF16, 1, tensor.bytes), transformers);
+  void normWeight(const std::string &name, uint64_t elements, Conversion conversion) {
+    const SourceTensor &tensor = require(name + ".weight", {"BF16", "F32"}, {elements});
+    if (tensor.dtype == "F32") {
+      if (conversion != Conversion::WidenToFloat32)
+        throw WeightStoreError("fp32 source norm requires uncentered fp32 output: " + name);
+      image_.copy(rows(name + ".weight", tensor, ggml::kF32, 1, tensor.bytes));
+    } else {
+      image_.copy(rows(name + ".weight", tensor, ggml::kBF16, 1, tensor.bytes), conversion);
+    }
   }
 
   // The module's native rows, which must be quantized.
@@ -307,6 +323,7 @@ private:
   const SafetensorsCheckpoint &checkpoint_;
   const QwenTargetDimensions &geometry_;
   const ModuleNames names_;
+  Conversion norms_;
   gguf::ImageBuilder image_;
 };
 
@@ -324,12 +341,13 @@ struct QuantizedModules {
   void decay(const std::string &) {}
   void projection(const std::string &module, uint64_t, uint64_t) { modules.push_back(module); }
   void experts(const std::string &mlp, const std::string &projection, uint64_t, uint64_t) {
-    const std::string module = names == ModuleNames::Mlx ? mlp + "switch_mlp." + projection : mlp + "experts";
+    const std::string module = names != ModuleNames::Transformers ? mlp + "switch_mlp." + projection : mlp + "experts";
     if (modules.empty() || modules.back() != module) modules.push_back(module);
   }
   void alphaBeta(const std::string &, const std::string &) {}
   void router(const std::string &, uint64_t, uint64_t) {}
   void floatTensor(const std::string &, uint64_t, uint64_t) {}
+  void rawFloat(const std::string &, std::vector<uint64_t>) {}
   void embedding(const std::string &) {}
 
   ModuleNames names;
@@ -379,6 +397,14 @@ void walkLayer(Walk &b, const QwenTargetDimensions &g, ModuleNames names, uint32
     b.projection(mlp + "up_proj", g.intermediateSize, g.hiddenSize);
     b.projection(mlp + "down_proj", g.hiddenSize, g.intermediateSize);
   }
+  if (g.manifoldStreams && index >= g.manifoldFirstLayer && index < g.manifoldEndLayer) {
+    const uint64_t streams = g.manifoldStreams;
+    const uint64_t coefficients = 2 * streams + streams * streams;
+    for (const char *router : {"mhc_attn", "mhc_ffn"}) {
+      b.rawFloat(prefix + router + ".weight", {coefficients, streams * g.hiddenSize});
+      b.rawFloat(prefix + router + ".bias", {coefficients});
+    }
+  }
 }
 
 template <class Walk> void walkHead(Walk &b, const QwenTargetDimensions &g, ModuleNames names) {
@@ -390,9 +416,44 @@ template <class Walk> void walkEmbedding(Walk &b, ModuleNames names) {
   b.embedding(modelPrefix(names) + "embed_tokens");
 }
 
+// Most families follow the converter's naming convention. SenseNova releases
+// also ship uncentered FP32 norm sidecars; distinguish their stored values.
+Conversion normConversion(const SafetensorsCheckpoint &checkpoint, const QwenTargetDimensions &geometry,
+                          ModuleNames names) {
+  if (!geometry.attentionNormMean)
+    return float32Norms(names) ? Conversion::CenteredNorm : Conversion::None;
+  double sum = 0.0;
+  uint64_t count = 0;
+  for (uint32_t layer = 0; layer < geometry.weightLayers(); ++layer) {
+    if (!geometry.isFullAttentionLayer(layer)) continue;
+    for (const char *norm : {"self_attn.q_norm.weight", "self_attn.k_norm.weight"}) {
+      const std::string name = modelPrefix(names) + "layers." + std::to_string(layer) + "." + norm;
+      const SourceTensor *tensor = checkpoint.find(name);
+      if (!tensor || (tensor->dtype != "BF16" && tensor->dtype != "F32") ||
+          (tensor->shape.size() != 1 || tensor->shape.front() != geometry.attentionHeadDimension))
+        throw WeightStoreError("source tensor type or shape does not match: " + name);
+      if (tensor->dtype == "F32") {
+        std::vector<float> values(geometry.attentionHeadDimension);
+        tensor->read(0, {reinterpret_cast<uint8_t *>(values.data()), values.size() * sizeof(float)});
+        for (const float value : values) sum += value;
+      } else {
+        std::vector<uint16_t> values(geometry.attentionHeadDimension);
+        tensor->read(0, {reinterpret_cast<uint8_t *>(values.data()), values.size() * sizeof(uint16_t)});
+        for (const uint16_t value : values) sum += widenBfloat16(value);
+      }
+      count += geometry.attentionHeadDimension;
+    }
+  }
+  if (!count) throw WeightStoreError("the checkpoint holds no attention q or k norm to tell its norms' storage by");
+  const double mean = sum / double(count), multipliers = geometry.attentionNormMean, below = multipliers - 1.0;
+  return std::abs(mean - below) < std::abs(mean - multipliers) ? Conversion::CenteredNorm
+                                                               : Conversion::WidenToFloat32;
+}
+
 } // namespace
 
 ModuleNames moduleNames(const SafetensorsCheckpoint &checkpoint) {
+  if (checkpoint.find("model.embed_tokens.weight")) return ModuleNames::MlxLm;
   return checkpoint.find("lm_head.weight") || checkpoint.find("lm_head.weight_packed") ? ModuleNames::Transformers
                                                                                          : ModuleNames::Mlx;
 }
@@ -400,17 +461,18 @@ ModuleNames moduleNames(const SafetensorsCheckpoint &checkpoint) {
 std::vector<gguf::Image> planImages(const SafetensorsCheckpoint &checkpoint, const QwenTargetDimensions &geometry,
                                    gguf::PlanOptions options) {
   const ModuleNames names = moduleNames(checkpoint);
+  const Conversion norms = normConversion(checkpoint, geometry, names);
   std::vector<gguf::Image> images;
-  for (uint32_t layer = 0; layer < geometry.layers; ++layer) {
-    Builder b(checkpoint, geometry, names, "layer-" + std::to_string(layer) + ".bin", layer,
+  for (uint32_t layer = 0; layer < geometry.weightLayers(); ++layer) {
+    Builder b(checkpoint, geometry, names, norms, "layer-" + std::to_string(layer) + ".bin", layer,
               geometry.isFullAttentionLayer(layer) ? 1u : 0u, options);
     walkLayer(b, geometry, names, layer);
     images.push_back(b.finish());
   }
-  Builder head(checkpoint, geometry, names, "head.bin", geometry.layers, 2);
+  Builder head(checkpoint, geometry, names, norms, "head.bin", geometry.weightLayers(), 2);
   walkHead(head, geometry, names);
   images.push_back(head.finish());
-  Builder embedding(checkpoint, geometry, names, "embedding.bin", geometry.vocabularySize, geometry.hiddenSize);
+  Builder embedding(checkpoint, geometry, names, norms, "embedding.bin", geometry.vocabularySize, geometry.hiddenSize);
   walkEmbedding(embedding, names);
   images.push_back(embedding.finish());
   return images;
@@ -425,7 +487,7 @@ uint32_t mlxFormat(std::string_view mode, uint32_t bits, uint32_t group) noexcep
 
 std::vector<std::string> quantizedModules(const QwenTargetDimensions &geometry, ModuleNames names) {
   QuantizedModules walk(names);
-  for (uint32_t layer = 0; layer < geometry.layers; ++layer) walkLayer(walk, geometry, names, layer);
+  for (uint32_t layer = 0; layer < geometry.weightLayers(); ++layer) walkLayer(walk, geometry, names, layer);
   walkHead(walk, geometry, names);
   walkEmbedding(walk, names);
   return std::move(walk.modules);

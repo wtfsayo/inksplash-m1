@@ -114,6 +114,9 @@ class DraftAttention final {
 public:
   [[nodiscard]] static DraftAttentionPlan plan(DraftAttentionShape shape,
                                                uint32_t lanes);
+  // The groups the attention core deals a (lane, KV head)'s ring to: a 256-wide head's
+  // SPLASH_DRAFT_ATTENTION_SPLITS_D256, any other SPLASH_DRAFT_ATTENTION_SPLITS.
+  [[nodiscard]] static uint32_t splits(DraftAttentionShape shape) noexcept;
 
   static void addConvolution(metal::CommandGraph &graph,
                              DraftConvolutionBuffers buffers,

@@ -120,6 +120,7 @@ CONCRETE_MODEL_HEADERS = (
     "model/QwenTargetFiles.hpp",
     "model/QwenTargetLoader.hpp",
     "model/Runtime.hpp",
+    "model/SenseNovaLoop.hpp",
     "model/WeightStore.hpp",
 )
 # The layers, top down: each layer's sources (a directory, a file, or with
@@ -483,6 +484,10 @@ def family_names(path: Path) -> list[tuple[str, str]]:
     )
     return [(family.args[0].value, family.args[1].value) for family in families.elts]
 
+# Engine mechanism words are not family identifiers: SenseNova-Loop and
+# Inkling2Loop contain "loop", which also names the engine's own loops.
+ENGINE_WORDS = frozenset({"loop"})
+
 
 def family_words(
     families: list[tuple[str, str]], headers: tuple[str, ...]
@@ -504,7 +509,7 @@ def family_words(
         for family, repository in families
         for name in (words(family), words(repository.rpartition("/")[2]))
         for part in name
-        if part == name[0] or part in header_words
+        if part == name[0] or (part in header_words and part not in ENGINE_WORDS)
     )
 
 

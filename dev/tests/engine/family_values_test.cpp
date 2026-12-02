@@ -48,6 +48,13 @@ model::DFlashDraftLayout draftOf(std::string_view family) {
     constexpr std::array<uint32_t, 4> layers{4, 22, 40, 47};
     return model::draftLayout(target.hiddenSize, target.vocabularySize, 3, 9216, 1'000'000.0F, layers);
   }
+  if (family == model::SenseNovaLoopLayout{}.family) {
+    constexpr model::SenseNovaLoopLayout target;
+    constexpr std::array<uint32_t, 4> layers{3, 27, 51, 54};
+    auto draft = model::draftLayout(target.hiddenSize, target.vocabularySize, 5, 8192, 10'000'000.0F, layers, 16, 4, 256);
+    draft.finalNormFeature = true;
+    return draft;
+  }
   throw std::logic_error(std::string(family) + " has no draft to take its values with");
 }
 

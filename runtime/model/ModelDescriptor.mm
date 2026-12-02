@@ -184,11 +184,11 @@ void requireBooleans(NSDictionary *object, std::string_view where,
 // (kv::Layout::windowed), else full_attention.
 void requireLayerTypes(NSArray *types, const QwenHybridLayout &target,
                        std::string_view source, std::string_view label) {
-  if (types.count != target.layers)
+  if (types.count != target.weightLayers())
     throw std::invalid_argument(std::string(label) + " count mismatch: " + std::string(source) +
                                 " " + std::to_string(types.count) + ", runtime " +
-                                std::to_string(target.layers));
-  for (uint32_t layer = 0, attention = 0; layer < target.layers; ++layer) {
+                                std::to_string(target.weightLayers()));
+  for (uint32_t layer = 0, attention = 0; layer < target.weightLayers(); ++layer) {
     NSString *expected = !target.isFullAttentionLayer(layer)       ? @"linear_attention"
                          : target.kvLayout().windowed(attention++) ? @"sliding_attention"
                                                                    : @"full_attention";
@@ -239,9 +239,9 @@ std::optional<SizeDifference> sizeDifference(NSDictionary *text, const QwenHybri
                                              TargetSource source) {
   const std::initializer_list<ExpectedNumber> sizes{
       {"hidden_size", target.hiddenSize},
-      {"num_hidden_layers", target.layers},
+      {"num_hidden_layers", target.weightLayers()},
       {"vocab_size", target.vocabularySize},
-      {"max_position_embeddings", target.nativeContextTokens},
+      {"max_position_embeddings", target.configContextTokens ? target.configContextTokens : target.nativeContextTokens},
       {"num_attention_heads", target.attentionQueryHeads},
       {"num_key_value_heads", target.attentionKvHeads},
       {"head_dim", target.attentionHeadDimension}};
@@ -352,7 +352,11 @@ void validateTextConfig(NSDictionary *text, const QwenHybridLayout &target, Targ
   NSString *typeKey = rope[@"rope_type"] ? @"rope_type" : @"type";
   const std::string typeLabel =
       std::string("text config rope_parameters ") + typeKey.UTF8String;
-  requireEqual(requireString(rope, typeKey, typeLabel), "default", name, typeLabel);
+  requireEqual(requireString(rope, typeKey, typeLabel), target.configContextTokens ? "yarn" : "default", name, typeLabel);
+  if (target.configContextTokens)
+    requireNumbers(rope, name, "text config rope_parameters",
+                   {{"factor", double(target.configContextTokens) / target.nativeContextTokens},
+                    {"original_max_position_embeddings", target.nativeContextTokens}});
 }
 
 // The whole numbers of a JSON array, which must be `expected`, in order.
@@ -745,9 +749,6 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   requireNumbers(draft, "checkpoint", "draft config",
                  {{"hidden_size", target.hiddenSize},
                   {"vocab_size", target.vocabularySize},
-                  {"num_attention_heads", SPLASH_DRAFT_QUERY_HEADS},
-                  {"num_key_value_heads", SPLASH_DRAFT_KV_HEADS},
-                  {"head_dim", SPLASH_DRAFT_HEAD_DIMENSION},
                   {"sliding_window", ExecutionLimits::draftContextTokens},
                   {"rms_norm_eps", SPLASH_RMS_EPSILON}});
   requireBooleans(draft, "draft config",
@@ -797,12 +798,33 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
       throw std::invalid_argument("draft config target_layer_ids names a layer past the target's");
     targetLayers.push_back(target.draftReadsLayerInputs ? id - 1 : id);
   }
-  const DFlashDraftLayout layout =
+  bool finalNormFeature = false;
+  if (draft[@"target_feature_sources"]) {
+    NSArray *sources = requireArray(draft, @"target_feature_sources", "draft config target_feature_sources");
+    if (sources.count != targetLayers.size() && sources.count != targetLayers.size() + 1)
+      throw std::invalid_argument("draft config target_feature_sources must match target_layer_ids");
+    for (NSUInteger i = 0; i < targetLayers.size(); ++i)
+      if (requireWhole(sources[i], "draft config target_feature_sources") != [ids[i] unsignedIntValue])
+        throw std::invalid_argument("draft config target_feature_sources must match target_layer_ids");
+    if (sources.count > targetLayers.size()) {
+      if (![sources.lastObject isEqual:@"final_postnorm"] || targetLayers.empty() ||
+          target.draftReadsLayerInputs || targetLayers.size() >= ExecutionLimits::maximumDraftTargetLayers)
+        throw std::invalid_argument("draft config target_feature_sources has an invalid final feature");
+      finalNormFeature = true;
+    }
+  }
+  if (flash[@"capture_final_norm"])
+    requireBooleans(flash, "draft config dflash_config", {{"capture_final_norm", finalNormFeature ||
+        (target.draftReadsLayerInputs && [ids.lastObject unsignedIntValue] == target.layers)}});
+  DFlashDraftLayout layout =
       draftLayout(target.hiddenSize, target.vocabularySize,
                   requireWhole(draft[@"num_hidden_layers"], "draft config num_hidden_layers"),
                   requireWhole(draft[@"intermediate_size"], "draft config intermediate_size"),
                   requireNumber(rope[@"rope_theta"], "draft config rope_parameters rope_theta").floatValue,
-                  targetLayers);
+                  targetLayers, requireWhole(draft[@"num_attention_heads"], "draft config num_attention_heads"),
+                  requireWhole(draft[@"num_key_value_heads"], "draft config num_key_value_heads"),
+                  requireWhole(draft[@"head_dim"], "draft config head_dim"));
+  layout.finalNormFeature = finalNormFeature;
   return layout;
 }
 
@@ -877,6 +899,8 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   std::optional<TargetLayout> target;
   std::optional<SizeDifference> nearest;
   forEachFamily([&](const auto &layout) {
+    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(layout)>, SenseNovaLoopLayout>)
+      if (![config[@"model_type"] isEqual:@"sensenova_loop"]) return;
     if (layout.modelType != type || layout.flatConfig != flat || target) return;
     auto difference = sizeDifference(text, layout, targetSource);
     if (!difference) target = layout;
@@ -896,6 +920,17 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
     if (targetSource == TargetSource::Safetensors && !layout.loadsSafetensors)
       throw std::invalid_argument(std::string(layout.family) + " loads from a GGUF only");
     validateTextConfig(text, layout, targetSource);
+    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(layout)>, SenseNovaLoopLayout>) {
+      requireEqual(requireString(config, @"model_type", "model type"), "sensenova_loop", "checkpoint", "model type");
+      NSDictionary *loop = requireObject(config, @"loop_settings", "loop_settings");
+      requireNumbers(loop, "checkpoint", "loop_settings",
+                     {{"start", layout.schedule.first}, {"end", layout.schedule.end}, {"eval_count", layout.schedule.passes}});
+      NSDictionary *mhc = requireObject(config, @"mhc", "mhc");
+      requireNumbers(mhc, "checkpoint", "mhc",
+                     {{"start", layout.manifoldFirstLayer}, {"end", layout.manifoldEndLayer},
+                      {"streams", layout.manifoldStreams}, {"iterations", layout.manifoldIterations}, {"pre_scale", 1}});
+      requireBooleans(mhc, "mhc", {{"fixed_identity", false}});
+    }
     if constexpr (std::is_same_v<std::decay_t<decltype(layout)>, InklingLayout>)
       requireNumbers(config, sourceName(targetSource), "config", {{"eos_token_id", 200006}});
     if (targetSource == TargetSource::Safetensors) requireQuantization(config, layout);
@@ -951,6 +986,11 @@ ModelDescriptor makeModelDescriptor(std::string name, TargetLayout target,
       [&](const auto &layout) {
         result.capabilities = {layout.vocabularySize,
                                layout.nativeContextTokens, sparseKvShape(layout)};
+        if (layout.configContextTokens) {
+          result.ropeScaling = {.factor = double(layout.configContextTokens) / layout.nativeContextTokens,
+                                .originalContextTokens = layout.nativeContextTokens};
+          result.capabilities.maximumContextTokens = layout.configContextTokens;
+        }
         result.targetKvLayout = layout.kvLayout();
         result.stateLayout = {layout.gdnStateLayout(), draftStateLayout(draft)};
       },
@@ -981,7 +1021,7 @@ bool ModelDescriptor::valid() const noexcept {
                (!capabilities.sparseKv || capabilities.sparseKv->blockTokens == SPLASH_ATTENTION_BLOCK_TOKENS) &&
                layout.hiddenSize == draftHiddenSize(draft) &&
                !draftTargetLayerIds(draft).empty() &&
-               draftTargetLayerIds(draft).size() <= ExecutionLimits::maximumDraftTargetLayers &&
+               draftTargetLayerIds(draft).size() <= ExecutionLimits::maximumDraftTargetLayers - (draftFinalNormFeature(draft) ? 1u : 0u) &&
                draftTargetLayerIds(draft).back() < layout.layers &&
                (!std::holds_alternative<DSparkDraftLayout>(draft) ||
                 std::is_same_v<std::decay_t<decltype(layout)>, InklingLayout>) &&
@@ -995,10 +1035,18 @@ bool ModelDescriptor::valid() const noexcept {
 }
 
 ModelDescriptor servedFor(ModelDescriptor model, uint32_t contextTokens) {
-  if (model.ropeScaling.yarn())
-    throw std::invalid_argument("the target's RoPE is already scaled");
   std::visit(
       [&](const auto &layout) {
+        // A family whose config scales its RoPE (configContextTokens: SenseNova-Loop's YaRN, which its reference
+        // computes at every length) keeps that scaling at every context up to its window.
+        if (layout.configContextTokens) {
+          if (contextTokens > layout.configContextTokens)
+            throw std::invalid_argument(std::string(layout.family) + " serves at most " +
+                                        std::to_string(layout.configContextTokens) + " tokens of context");
+          return;
+        }
+        if (model.ropeScaling.yarn())
+          throw std::invalid_argument("the target's RoPE is already scaled");
         if (contextTokens <= layout.nativeContextTokens)
           return;
         if (contextTokens > layout.yarnContextTokens)
@@ -1022,8 +1070,8 @@ std::vector<FamilyFacts> familyFacts() {
                      .recurrentState = layout.gdnStateLayout().layers > 0,
                      .pleTable = layout.pleNgram > 0,
                      .sparseKv = sparseKvShape(layout).has_value(),
-                     .denseFfn = layout.ffnKind == QwenFfnKind::Dense,
-                     .contextTokens = layout.nativeContextTokens,
+                     .denseFfn = layout.ffnKind == QwenFfnKind::Dense && !layout.manifoldStreams,
+                     .contextTokens = layout.configContextTokens ? layout.configContextTokens : layout.nativeContextTokens,
                      .maximumContextTokens = layout.maximumContextTokens()});
   });
   return facts;

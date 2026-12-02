@@ -67,6 +67,24 @@ int main() {
     shard(root / "model.safetensors", valid, 8);
     rejects([&] { SafetensorsCheckpoint invalid(root); }, "safetensors data range is invalid",
             "truncated tensor accepted");
+    const splash::test::TemporaryDirectory indexed("splash-safetensors-index");
+    const auto &indexRoot = indexed.path();
+    shard(indexRoot / "model-00001.safetensors", valid);
+    shard(indexRoot / "mtp.safetensors", valid);
+    splash::test::writeFile(indexRoot / "model.safetensors.index.json",
+                            R"({"weight_map":{"a":"model-00001.safetensors"}})");
+    shard(indexRoot / "model.fp32norms.safetensors",
+          R"({"fp32_norm.a":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}})");
+    SafetensorsCheckpoint withNorms(indexRoot);
+    require(withNorms.require("a").dtype == "F32", "sidecar norm did not replace shard tensor");
+    shard(indexRoot / "model.fp32norms.safetensors",
+          R"({"fp32_norm.a":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})");
+    rejects([&] { SafetensorsCheckpoint invalid(indexRoot); }, "invalid fp32 norm sidecar tensor: fp32_norm.a",
+            "a sidecar with a different shape was accepted");
+    shard(indexRoot / "model.fp32norms.safetensors",
+          R"({"fp32_norm.other":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}})");
+    rejects([&] { SafetensorsCheckpoint invalid(indexRoot); }, "invalid fp32 norm sidecar tensor: fp32_norm.other",
+            "a sidecar without a shard tensor was accepted");
     std::cout << "safetensors checkpoint: bounded reads, metadata, written and malformed sources PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

@@ -232,6 +232,7 @@ inline uint32_t typeOf(const TensorTypes &types, const std::string &name) {
 // ggufArchitecture: flint for one without GDN layers, qwen4exp for
 // hyper-connected streams, else qwen35moe or qwen35 by its FFN.
 inline std::string architecture(const model::QwenTargetDimensions &g) {
+  if (g.manifoldStreams) return "sensenova_loop";
   if (g.layers && !g.gdnLayerCount()) return "flint";
   return g.hyperConnected() ? "qwen4exp" : g.ffnKind == model::QwenFfnKind::SparseMoe ? "qwen35moe" : "qwen35";
 }
@@ -270,8 +271,10 @@ inline std::vector<Tensor> tensorTable(const model::QwenTargetDimensions &g, con
     add(stem + "_up.weight", {g.hyperRank, streams});
     if (inject) add(stem + "_inject.weight", {streams, g.hyperConnections});
   };
-  for (uint32_t layer = 0; layer < g.layers; ++layer) {
-    const std::string p = "blk." + std::to_string(layer) + ".";
+  for (uint32_t layer = 0; layer < g.weightLayers(); ++layer) {
+    const uint32_t block = g.manifoldStreams && layer >= g.manifoldEndLayer
+                               ? layer + g.layers - g.weightLayers() : layer;
+    const std::string p = "blk." + std::to_string(block) + ".";
     mix(p + "hc_attn", true, p + "attn_norm.weight");
     if (g.isFullAttentionLayer(layer)) {
       // The queries and, with attentionGate, their gate.
@@ -289,10 +292,15 @@ inline std::vector<Tensor> tensorTable(const model::QwenTargetDimensions &g, con
         add(p + "indexer.k_norm.weight", {g.indexerHeadDimension});
       }
     } else {
-      add(p + "attn_qkv.weight", {hidden, g.convolutionDimension});
-      add(p + "attn_gate.weight", {hidden, valueRows});
-      add(p + "ssm_beta.weight", {hidden, g.gdnValueHeads});
-      add(p + "ssm_alpha.weight", {hidden, g.gdnValueHeads});
+      if (g.manifoldStreams) {
+        add(p + "attn_qkv_gate.weight", {hidden, g.convolutionDimension + valueRows});
+        add(p + "ssm_beta_alpha.weight", {hidden, 2ull * g.gdnValueHeads});
+      } else {
+        add(p + "attn_qkv.weight", {hidden, g.convolutionDimension});
+        add(p + "attn_gate.weight", {hidden, valueRows});
+        add(p + "ssm_beta.weight", {hidden, g.gdnValueHeads});
+        add(p + "ssm_alpha.weight", {hidden, g.gdnValueHeads});
+      }
       add(p + "ssm_conv1d.weight", {model::kGdnConvolutionTaps, g.convolutionDimension});
       add(p + "ssm_a", {g.gdnValueHeads});
       add(p + "ssm_dt.bias", {g.gdnValueHeads});
@@ -315,6 +323,13 @@ inline std::vector<Tensor> tensorTable(const model::QwenTargetDimensions &g, con
       add(p + "ffn_gate.weight", {hidden, g.intermediateSize});
       add(p + "ffn_up.weight", {hidden, g.intermediateSize});
       add(p + "ffn_down.weight", {g.intermediateSize, hidden});
+    }
+    if (g.manifoldStreams && layer >= g.manifoldFirstLayer && layer < g.manifoldEndLayer) {
+      const uint64_t coefficients = 2 * g.manifoldStreams + g.manifoldStreams * g.manifoldStreams;
+      for (const char *router : {"hc_attn_fn", "hc_ffn_fn"}) {
+        add(p + router + ".weight", {hidden * g.manifoldStreams, coefficients});
+        add(p + router + ".bias", {coefficients});
+      }
     }
     if (g.pleNgram && layer == g.pleLayer) {
       add(p + "ple_key.weight", {g.pleWidth(), streams});
@@ -349,7 +364,7 @@ inline bool isNorm(std::string_view name) { return name.ends_with("norm.weight")
 
 // The F32 tensors the kernels read as bf16, which must hold bf16 values.
 inline bool readAsBfloat16(const Tensor &tensor) {
-  return tensor.name.ends_with("ssm_conv1d.weight") || tensor.name.ends_with("ssm_dt.bias");
+  return tensor.name.ends_with("ssm_conv1d.weight");
 }
 
 inline Tensor &tensorNamed(std::vector<Tensor> &tensors, const std::string &name) {
@@ -520,7 +535,26 @@ inline std::vector<test_gguf::Key> metadata(const model::QwenTargetDimensions &g
   const auto key = [&](const char *name, uint32_t value) {
     keys.push_back(test_gguf::uint32Key(arch + "." + name, value));
   };
-  key("block_count", g.layers);
+  key("block_count", g.layers + (g.manifoldStreams ? 1 : 0));
+  if (g.manifoldStreams) {
+    key("nextn_predict_layers", 1);
+    key("loop.start", g.manifoldFirstLayer);
+    key("loop.end", g.manifoldEndLayer);
+    key("loop.count", 2);
+    key("mhc.start", g.manifoldFirstLayer);
+    key("mhc.end", g.manifoldEndLayer);
+    key("mhc.streams", g.manifoldStreams);
+    key("mhc.iterations", 20);
+    keys.push_back(test_gguf::boolKey(arch + ".mhc.fixed_identity", false));
+    keys.push_back(test_gguf::float32Key(arch + ".mhc.pre_scale", 1));
+    keys.push_back(test_gguf::stringKey(arch + ".rope.scaling.type", "yarn"));
+    keys.push_back(test_gguf::float32Key(arch + ".rope.scaling.factor", 2));
+    key("rope.scaling.original_context_length", g.nativeContextTokens);
+    std::vector<bool> recurrent;
+    for (uint32_t layer = 0; layer < g.layers; ++layer) recurrent.push_back(!g.isFullAttentionLayer(layer));
+    recurrent.push_back(false);
+    keys.push_back(test_gguf::boolArrayKey(arch + ".attention.recurrent_layers", recurrent));
+  }
   if (g.hyperConnected()) {
     key("hyper_connection.count", g.hyperConnections);
     key("hyper_connection.low_rank", g.hyperRank);

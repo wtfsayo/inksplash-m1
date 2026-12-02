@@ -97,10 +97,16 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // A target of `dimensions` whose DFlash2 draft reads the output rows of
   // `captureLayers` (DFlashDraftLayout::targetLayerIds); more than the
   // geometry holds leave it invalid.
-  QwenTargetGeometry(const QwenTargetDimensions &dimensions, std::span<const uint32_t> captureLayers)
-      : QwenTargetDimensions(dimensions), captureLayerCount(static_cast<uint32_t>(captureLayers.size())) {
-    if (captureLayerCount <= captureLayerValues.size())
+  QwenTargetGeometry(const QwenTargetDimensions &dimensions, std::span<const uint32_t> captureLayers,
+                     bool finalNormFeature = false)
+      : QwenTargetDimensions(dimensions),
+        captureLayerCount(static_cast<uint32_t>(captureLayers.size()) + (finalNormFeature ? 1u : 0u)) {
+    if (std::ranges::any_of(captureLayers, [&](uint32_t layer) { return layer >= dimensions.layers; })) {
+      captureLayerCount = 0;
+    } else if (captureLayerCount <= captureLayerValues.size()) {
       std::ranges::copy(captureLayers, captureLayerValues.begin());
+      if (finalNormFeature) captureLayerValues[captureLayers.size()] = dimensions.layers;
+    }
   }
 
   // The format of the sparse MoE blocks' routers, which their plans follow
@@ -178,7 +184,7 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
     const auto captured = [&] {
       if (!captureLayerCount || captureLayerCount > ExecutionLimits::maximumDraftTargetLayers) return false;
       const auto ids = captureLayers();
-      return std::ranges::adjacent_find(ids, std::ranges::greater_equal{}) == ids.end() && ids.back() < layers;
+      return std::ranges::adjacent_find(ids, std::ranges::greater_equal{}) == ids.end() && ids.back() <= layers;
     };
     const bool dense = intermediateSize && sized(gateUpProjections);
     return captured() && stateLayout.layers + kvLayout.attentionLayers == layers &&
@@ -425,8 +431,9 @@ template <class Weights> void includeFamilyProjections(QwenTargetGeometry &, con
 // every projection its weights dispatch and the formats of its MoE blocks'
 // expert weights.
 template <class Weights>
-[[nodiscard]] QwenTargetGeometry qwenTargetGeometry(const Weights &weights, std::span<const uint32_t> captureLayers) {
-  QwenTargetGeometry geometry(weights.layout, captureLayers);
+[[nodiscard]] QwenTargetGeometry qwenTargetGeometry(const Weights &weights, std::span<const uint32_t> captureLayers,
+                                                    bool finalNormFeature = false) {
+  QwenTargetGeometry geometry(weights.layout, captureLayers, finalNormFeature);
   geometry.kvLayout = weights.layout.kvLayout();
   geometry.stateLayout = weights.layout.gdnStateLayout();
   std::vector<const ops::BlockMoeWeights *> moeBlocks;
@@ -615,6 +622,9 @@ protected:
   struct BlockOutput final {
     metal::MetalBuffer rows;
     metal::MetalBuffer residual;
+    metal::MetalBuffer manifoldStreams{};
+    metal::MetalBuffer manifoldCoefficients{};
+    uint32_t manifoldStreamCount = 0;
   };
 
   // The checked steps of a prefill's chunks, each with its plans, as a
@@ -723,6 +733,7 @@ protected:
   void addNormalizedHead(metal::CommandGraph &graph, const ops::NormWeights &finalNorm, metal::MetalBuffer hidden,
                          metal::MetalBuffer finalHidden, metal::MetalBuffer logits, uint32_t rows,
                          ops::LinearScratch scratch) const;
+  void addDraftCapture(const PrefillStep &step, uint32_t index, const metal::MetalBuffer &output) const;
   // Copies `rows` rows of a layer's output rows, from row `sourceRow` of
   // `output`, into capture slot `slot` of the captured hidden rows from row
   // `destinationRow`: the draft's capture of a layer whose output is one row

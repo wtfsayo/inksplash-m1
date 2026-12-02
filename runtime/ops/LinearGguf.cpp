@@ -561,6 +561,19 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
   const std::string suffix = "_l" + std::to_string(lanes);
   const std::string prefix = mma() ? "gguf_decode_sgf_" : "gguf_decode_sg_";
   const auto [partials, counters] = splitScratch(b, config.splits);
+  // Merge on the projection grid to retain its occupancy; Apple7 timing: <measured on M1 Max>.
+  if (b.manifoldStreamCount) {
+    if (segments.size() != 1 || segments.front().isFloat() || segments.front().columnOffset != 0 ||
+        segments.front().outputSize != n || plan.destination() != FloatOutput::BFloat16 || p.rotation)
+      throw std::invalid_argument("manifold merge requires one unrotated bf16 projection");
+    const QuantizedSegment &s = segments.front();
+    graph.add(prefix + s.name() + suffix + "_mhc",
+              {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, b.manifoldStreams,
+               partials, counters, b.manifoldCoefficients},
+              GgufDecodeParams{k, config.splits, n, s.columnOffset, (w.rows << 3) | b.manifoldStreamCount},
+              {s.outputSize / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
+    return;
+  }
   if (config.oneGateUpPass) {
     const std::vector<QuantizedSegment> &gates = gate->blocks().segments;
     if (!mma() || segments.size() != 1 || gates.size() != 1 ||

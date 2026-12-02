@@ -8,6 +8,7 @@
 #include "Qwen3_6Moe.hpp"
 #include "Qwen3_8.hpp"
 #include "Qwen4Exp.hpp"
+#include "SenseNovaLoop.hpp"
 #include "RopeScaling.hpp"
 #include "ops/Vision.hpp"
 
@@ -22,11 +23,16 @@
 
 namespace splash::model {
 
-using TargetLayout = std::variant<Qwen3_8Layout, Qwen3_6MoeLayout, Qwen4ExpLayout, FlintLayout, InklingLayout>;
+using TargetLayout = std::variant<Qwen3_8Layout, Qwen3_6MoeLayout, Qwen4ExpLayout, FlintLayout, InklingLayout, SenseNovaLoopLayout>;
 using DraftLayout = std::variant<DFlashDraftLayout, DSparkDraftLayout>;
 
 [[nodiscard]] inline std::span<const uint32_t> draftTargetLayerIds(const DraftLayout &draft) {
   return std::visit([](const auto &layout) { return layout.targetLayerIds(); }, draft);
+}
+
+[[nodiscard]] inline bool draftFinalNormFeature(const DraftLayout &draft) {
+  const auto *layout = std::get_if<DFlashDraftLayout>(&draft);
+  return layout && layout->finalNormFeature;
 }
 
 [[nodiscard]] inline DraftStateLayout draftStateLayout(const DraftLayout &draft) {
@@ -50,7 +56,7 @@ using DraftLayout = std::variant<DFlashDraftLayout, DSparkDraftLayout>;
 // more value here. Refusals name them in this order, and a config's model type
 // finds its family among those of its type in it (describeSourceModel).
 inline constexpr std::tuple kFamilies{Qwen3_8Layout{}, Qwen3_6MoeLayout{}, kQwen3_5_122BLayout, Qwen4ExpLayout{},
-                                      FlintLayout{}, InklingLayout{}};
+                                      FlintLayout{}, InklingLayout{}, SenseNovaLoopLayout{}};
 
 // Calls `use` with each family's layout, in kFamilies' order.
 template <class Use> constexpr void forEachFamily(Use use) {

@@ -193,7 +193,10 @@ $(METAL_BUILD): | $(BUILD)
 $(METAL_BUILD)/%.air: runtime/metal/kernels/%.metal $(KERNEL_HEADERS) \
 		| $(METAL_BUILD)
 	@mkdir -p $(dir $@)
-	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) -c $< -o $@
+	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) -c runtime/metal/kernels/$*.metal -o $@
+
+$(METAL_BUILD)/decode/draft_d256.air: runtime/metal/kernels/decode/draft.metal
+$(METAL_BUILD)/prefill/draft_context_d256.air: runtime/metal/kernels/prefill/draft_context.metal
 
 $(LIB): $(PRODUCTION_AIRS)
 	$(RUN_CONFIGURED) $(METALLIB) $(BUILD_INPUTS) -o $@
@@ -269,6 +272,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/MoE.cpp \
 	runtime/ops/Normalization.cpp \
 	runtime/ops/HyperConnection.cpp \
+	runtime/ops/ManifoldHyperConnection.cpp \
 	runtime/ops/NgramEmbedding.cpp \
 	runtime/ops/BlockIndexer.cpp \
 	runtime/ops/PagedAttention.cpp \
@@ -338,6 +342,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/VisionPreparation.cpp \
 	runtime/model/VisionLoader.cpp \
 	runtime/model/QwenTarget.cpp \
+	runtime/model/SenseNovaLoopTarget.cpp \
 	runtime/model/QwenTargetLoader.cpp \
 	runtime/model/DFlashDraft.cpp \
 	runtime/model/DSparkDraft.cpp \

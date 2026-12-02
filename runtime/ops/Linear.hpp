@@ -297,6 +297,9 @@ struct LinearBuffers final {
   // What the scratch table holds (for example after fused RMSNorm). A plan
   // that reads a table prepares one unless this describes its input.
   PreparedInput prepared{};
+  metal::MetalBuffer manifoldStreams{};
+  metal::MetalBuffer manifoldCoefficients{};
+  uint32_t manifoldStreamCount = 0;
 };
 
 // Whether plans may round activations to int8 where an int8-activation path

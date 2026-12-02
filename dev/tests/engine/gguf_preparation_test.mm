@@ -142,10 +142,10 @@ void checkDense(MetalBackend &backend, const std::filesystem::path &directory, c
   check(prepares("blk.0.ssm_conv1d.weight", model::gguf::Conversion::NarrowToBfloat16),
         "prepared convolution: exact bf16 in grouped head order");
   check(prepares("blk.0.ssm_a", model::gguf::Conversion::None), "prepared decay: F32 in grouped head order");
-  check(prepares("blk.0.ssm_dt.bias", model::gguf::Conversion::NarrowToBfloat16),
-        "prepared time bias: exact bf16 in grouped head order");
+  check(prepares("blk.0.ssm_dt.bias", model::gguf::Conversion::None),
+        "prepared time bias: F32 in grouped head order");
 
-  for (const std::string name : {"blk.0.ssm_conv1d.weight", "blk.0.ssm_dt.bias"}) {
+  for (const std::string name : {"blk.0.ssm_conv1d.weight"}) {
     std::vector<Tensor> inexact = target.tensors;
     const float value = 1.0f + 0x1p-10f;
     std::memcpy(tensorNamed(inexact, name).data.data() + 12, &value, 4);
@@ -1012,13 +1012,18 @@ void checkGgufNvfp4(MetalBackend &backend, const std::filesystem::path &director
 
 int main(int argc, char **argv) {
   @autoreleasepool {
-    if (argc != 4) {
-      std::fprintf(stderr, "usage: gguf-preparation METALLIB GOLDENS MLX_FIXTURE\n");
+    if (argc != 4 && (argc != 5 || std::string(argv[4]) != "gdn")) {
+      std::fprintf(stderr, "usage: gguf-preparation METALLIB GOLDENS MLX_FIXTURE [gdn]\n");
       return 2;
     }
     const splash::test::TemporaryDirectory directory("splash-gguf-preparation");
     const Goldens hashes = goldens(argv[2], @"gguf_images");
     MetalBackend backend(argv[1]);
+    if (argc == 5) {
+      guarded("preparation of the dense target", [&] { checkDense(backend, directory.path(), hashes); });
+      guarded("preparation of the MoE target", [&] { checkMoe(backend, directory.path(), hashes); });
+      return failures ? 1 : 0;
+    }
     // First, so that the peak allocation it checks against is its own.
     checkExecutor(backend, directory.path());
     guarded("transposed copies", [&] { checkTransposes(backend, directory.path()); });

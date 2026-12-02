@@ -37,6 +37,7 @@
 // values at four lanes under shader validation and then hung an M1 Max's GPU.
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
+#include "metal/abi/ManifoldHyperConnection.h"
 #include "metal/kernels/common/gguf_sgmatrix.h"
 #include "metal/kernels/common/gguf_tile.h"
 #include "metal/kernels/common/quant_formats.h"
@@ -194,6 +195,14 @@ inline vec<OperandType<F, true>, 2> operand_f32(typename F::Chunk ch, uint f, th
 // MLX affine 4-bit over whole spans, whose F32 chains take nibble_subnormal.
 template <class F> struct NibbleSpan { static constexpr constant bool value = false; };
 template <uint Groups> struct NibbleSpan<FmtAffine<4, Groups>> { static constexpr constant bool value = Groups >= 2; };
+// Affine 5/6-bit spans also fit as subnormals after the odd-pair shift (<measured on M1 Max>).
+template <class F> struct PackedSubnormalSpan { enum : uint { Bits = 0 }; };
+template <uint Groups> struct PackedSubnormalSpan<FmtAffine<5, Groups>> {
+  enum : uint { Bits = Groups >= 2 ? 5 : 0 };
+};
+template <uint Groups> struct PackedSubnormalSpan<FmtAffine<6, Groups>> {
+  enum : uint { Bits = Groups >= 2 ? 6 : 0 };
+};
 // The exact half operand 1 + code / 64 of pair f of a 4-bit chunk word: the codes at bits 4-7 of each halfword
 // below half 1's bits, where pair 1's already sit, which takes a shift, a mask and an or per pair (operand_f32
 // adds a subtraction), and a span chain whose min part (64 s against codes to 15) is half operand_f32's.
@@ -207,6 +216,21 @@ inline half2 nibble_operand(uint word, uint f) {
 inline half2 nibble_subnormal(uint word, uint f) {
   const uint at = f < 2 ? word : word >> 8;
   return as_type<half2>(at & (f & 1 ? 0x00F000F0u : 0x000F000Fu));
+}
+template <uint Bits> inline half2 packed_subnormal(uint2 chunk, uint f) {
+  const uint low = (f < 2 ? chunk.x : chunk.x >> 8) &
+                   (f & 1 ? 0x00F000F0u : 0x000F000Fu);
+  const uint high = Bits == 5
+      ? (chunk.y << (4 + 4 * (f & 1) - 2 * f)) & (f & 1 ? 0x01000100u : 0x00100010u)
+      : (f < 2 ? chunk.y << 4 : chunk.y >> 4) & (f & 1 ? 0x03000300u : 0x00300030u);
+  return as_type<half2>(low | high);
+}
+// Affine 8-bit codes enter as half subnormals, avoiding the 1024 offset subtraction; the span closes at 2^24 s
+// (<measured> on M1 Max). Multiply odd pairs arithmetically: their largest value is a normal half.
+inline half2 byte_subnormal(uint2 chunk, uint f) {
+  const uint word = f < 2 ? chunk.x : chunk.y;
+  const half2 value = as_type<half2>(quant_byte_pairs(word)[f & 1]);
+  return f & 1 ? value * half(16) : value;
 }
 // The same of a 5-bit chunk in Q5_K's planes, its fifth bits (pair p's at bits 2p and 16 + 2p) at bit 8 of each
 // halfword: 1 + code / 64, exact for codes to 31, where operand_f32 shifts them below the nibble and subtracts. On
@@ -468,6 +492,8 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
         if constexpr (F32 && NibbleChunk<F>::value) k = float2(64 * k.x, fma(64.0f, k.x, k.y));
         // The centered chains' Scale s.
         if constexpr (F32 && CenteredChunk<F>::value) k = CenteredChunk<F>::Scale * k;
+        // Hoist the wide-code power-of-two scale once per coefficient (<measured on M1 Max>).
+        if constexpr (F32 && S::Wide) k.x *= 16777216.0f;
         if constexpr (F32) cu[JS * (e / NC) * NC + e % NC] = k;
         else cu[e] = k;
       }
@@ -496,6 +522,9 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
 #pragma unroll
             for (uint f = 0; f < 4; ++f) {
               if constexpr (NibbleSpan<F>::value) a[nf][f] = nibble_subnormal(cur[nf][q], f);
+              else if constexpr (PackedSubnormalSpan<F>::Bits != 0)
+                a[nf][f] = packed_subnormal<PackedSubnormalSpan<F>::Bits>(cur[nf][q], f);
+              else if constexpr (S::Wide) a[nf][f] = byte_subnormal(cur[nf][q], f);
               else a[nf][f] = operand_f32<F>(cur[nf][q], f, lut);
             }
 #pragma unroll
@@ -518,10 +547,13 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
           const float2 sum = *(device const float2 *)rs + *(device const float2 *)(rs + 8);
 #pragma unroll
           for (uint nf = 0; nf < 2; ++nf) {
-            if constexpr (NibbleSpan<F>::value) {
+            if constexpr (NibbleSpan<F>::value || PackedSubnormalSpan<F>::Bits != 0) {
               // code = 2^24 operand, and cs is (s, m - 128 s): s code + m = 2^24 s operand + m.
               acc[r][nf] = fma(dot[r][nf], 16777216.0f * cs[nf].x, acc[r][nf]);
               acc[r][nf] = fma(sum, fma(128.0f, cs[nf].x, cs[nf].y), acc[r][nf]);
+            } else if constexpr (S::Wide) {
+              acc[r][nf] = fma(dot[r][nf], cs[nf].x, acc[r][nf]);
+              acc[r][nf] = fma(sum, cs[nf].y, acc[r][nf]);
             } else {
               acc[r][nf] = fma(dot[r][nf], cs[nf].x, acc[r][nf]);
               acc[r][nf] = fma(sum, cs[nf].y, acc[r][nf]);
@@ -543,6 +575,7 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
           for (uint f = 0; f < 4; ++f) {
             if constexpr (nibbles) a[nf][f] = nibble_operand(cur[nf][q], f);
             else if constexpr (centered) a[nf][f] = CenteredChunk<F>::operand(cur[nf][q], f);
+            else if constexpr (F32 && S::Wide) a[nf][f] = byte_subnormal(cur[nf][q], f);
             else if constexpr (F32) a[nf][f] = operand_f32<F>(cur[nf][q], f, lut);
             else a[nf][f] = operand<F>(cur[nf][q], f, lut);
           }
@@ -637,8 +670,25 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
       const uint column = p.out_offset + base + nf * 8 + fm;
 #pragma unroll
       for (uint i = 0; i < 2; ++i) {
-        const ulong at = ulong(r * 8 + fn + i) * p.out_stride + column;
-        out[at] = gguf_epilogue<Ep, Out>(acc[r][nf][i], aux, at);
+        const uint row = r * 8 + fn + i;
+        const ulong at = ulong(row) * p.out_stride + column;
+        if constexpr (Ep == EpManifoldMerge) {
+          const uint streams = p.spread & 7, rows = p.spread >> 3;
+          if (row < rows) {
+            device float *x = reinterpret_cast<device float *>(out) + ulong(row) * streams * p.out_stride + column;
+            device const float *c = reinterpret_cast<device const float *>(aux) + ulong(row) * (streams + streams * streams);
+            float old[MANIFOLD_HYPER_MAX_STREAMS];
+            for (uint s = 0; s < streams; ++s) old[s] = x[s * p.out_stride];
+            const float y = float(bfloat(acc[r][nf][i]));
+            for (uint s = 0; s < streams; ++s) {
+              float v = c[s] * y;
+              for (uint j = 0; j < streams; ++j) v += c[streams + s * streams + j] * old[j];
+              x[s * p.out_stride] = v;
+            }
+          }
+        } else {
+          out[at] = gguf_epilogue<Ep, Out>(acc[r][nf][i], aux, at);
+        }
       }
     }
 }
@@ -715,6 +765,7 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
         C k = coefficient<F, F32>(src[i], u, JS * (e / NC));
         if constexpr (F32 && NibbleChunk<F>::value) k = float2(64 * k.x, fma(64.0f, k.x, k.y));
         if constexpr (F32 && CenteredChunk<F>::value) k = CenteredChunk<F>::Scale * k;
+        if constexpr (F32 && S::Wide) k.x *= 16777216.0f;
         cu[JS * (e / NC) * NC + e % NC] = k;
       }
     }
@@ -742,6 +793,9 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
 #pragma unroll
             for (uint f = 0; f < 4; ++f) {
               if constexpr (NibbleSpan<F>::value) a[nf][f] = nibble_subnormal(cur[nf][q], f);
+              else if constexpr (PackedSubnormalSpan<F>::Bits != 0)
+                a[nf][f] = packed_subnormal<PackedSubnormalSpan<F>::Bits>(cur[nf][q], f);
+              else if constexpr (S::Wide) a[nf][f] = byte_subnormal(cur[nf][q], f);
               else a[nf][f] = operand_f32<F>(cur[nf][q], f, lut);
             }
 #pragma unroll
@@ -764,9 +818,12 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
           const float2 sum = *(device const float2 *)rs + *(device const float2 *)(rs + 8);
 #pragma unroll
           for (uint nf = 0; nf < 2; ++nf) {
-            if constexpr (NibbleSpan<F>::value) {
+            if constexpr (NibbleSpan<F>::value || PackedSubnormalSpan<F>::Bits != 0) {
               acc[r][nf] = fma(dot[r][nf], 16777216.0f * cs[nf].x, acc[r][nf]);
               acc[r][nf] = fma(sum, fma(128.0f, cs[nf].x, cs[nf].y), acc[r][nf]);
+            } else if constexpr (S::Wide) {
+              acc[r][nf] = fma(dot[r][nf], cs[nf].x, acc[r][nf]);
+              acc[r][nf] = fma(sum, cs[nf].y, acc[r][nf]);
             } else {
               acc[r][nf] = fma(dot[r][nf], cs[nf].x, acc[r][nf]);
               acc[r][nf] = fma(sum, cs[nf].y, acc[r][nf]);
@@ -788,6 +845,7 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
           for (uint f = 0; f < 4; ++f) {
             if constexpr (nibbles) a[nf][f] = nibble_operand(cur[nf][q], f);
             else if constexpr (centered) a[nf][f] = CenteredChunk<F>::operand(cur[nf][q], f);
+            else if constexpr (F32 && S::Wide) a[nf][f] = byte_subnormal(cur[nf][q], f);
             else if constexpr (F32) a[nf][f] = operand_f32<F>(cur[nf][q], f, lut);
             else a[nf][f] = operand<F>(cur[nf][q], f, lut);
           }
@@ -983,7 +1041,8 @@ QUANT_REGISTER_FORMATS(GGUF_SG_FORMAT)
   GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_a, F, L, EpNone, bfloat)                                         \
   GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_a_f32, F, L, EpNone, float)                                      \
   GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_r, F, L, EpResidual, bfloat)                                     \
-  GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_g, F, L, EpUpWithGate, bfloat)
+  GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_g, F, L, EpUpWithGate, bfloat)                                   \
+  GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_mhc, F, L, EpManifoldMerge, bfloat)
 #define GGUF_SGF_LANES(F, f)                                                                                    \
   GGUF_SGF_EPILOGUES(F, f, 1) GGUF_SGF_EPILOGUES(F, f, 2) GGUF_SGF_EPILOGUES(F, f, 3) GGUF_SGF_EPILOGUES(F, f, 4) \
   GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l1_gu, F, 1) GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l2_gu, F, 2) \

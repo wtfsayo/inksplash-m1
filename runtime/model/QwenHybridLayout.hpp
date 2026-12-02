@@ -40,7 +40,9 @@ struct QwenTargetDimensions {
   // runtime's KV ceiling (kv::kMaximumLogicalTokens).
   uint32_t nativeContextTokens = 0;
   uint32_t yarnContextTokens = 0;
+  uint32_t configContextTokens = 0;
   uint32_t layers = 0;
+  uint32_t physicalLayers = 0;
   uint32_t hiddenSize = 0;
   uint32_t vocabularySize = 0;
   uint32_t packedGdnWidth = 0;
@@ -56,6 +58,9 @@ struct QwenTargetDimensions {
   uint32_t attentionQueryHeads = 0;
   uint32_t attentionKvHeads = 0;
   uint32_t attentionHeadDimension = 0;
+  bool float32NormsOnly = false;
+  // Reference mean for identifying centered versus uncentered norms in this family.
+  float attentionNormMean = 0.0F;
   // Whether the attention's q projection holds each query head's output gate
   // after its queries, by whose sigmoid the attention's output rows multiply
   // (Qwen3.5's attn_output_gate); else it holds the queries alone.
@@ -144,6 +149,11 @@ struct QwenTargetDimensions {
   uint32_t pleHeadsPerNgram = 0;
   uint32_t pleHeadDimension = 0;
   uint32_t pleConvolutionTaps = 0;
+  uint32_t manifoldFirstLayer = 0;
+  uint32_t manifoldEndLayer = 0;
+  uint32_t manifoldStreams = 0;
+
+  [[nodiscard]] constexpr uint32_t weightLayers() const noexcept { return physicalLayers ? physicalLayers : layers; }
   // A family's own bytes of a state cell after those above (Inkling 2's
   // short-convolution histories, model/Inkling.hpp), zero for the others.
   uint64_t familyStateBytes = 0;

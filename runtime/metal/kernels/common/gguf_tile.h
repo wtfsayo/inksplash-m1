@@ -3,7 +3,7 @@
 
 // What both GGUF GEMM families (kernels/shared/gguf_linear.metal and
 // kernels/decode/linear_gguf_sgmatrix.metal) do to a finished fp32 sum.
-enum GgufEpilogue : ushort { EpNone, EpResidual, EpUpWithGate };
+enum GgufEpilogue : ushort { EpNone, EpResidual, EpUpWithGate, EpManifoldMerge };
 
 template <bool Softcap> inline bfloat moe_gate_product(float up, bfloat gate, float gate_cap, float up_cap) {
   const float g = float(gate), u = float(bfloat(up));

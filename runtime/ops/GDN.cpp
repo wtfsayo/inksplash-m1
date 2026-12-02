@@ -97,7 +97,7 @@ void requireMixerWeights(const GdnShape &shape, const metal::MetalBuffer &convol
   requireBytes(convolution, uint64_t{shape.convolutionDimension} * SPLASH_GDN_CONVOLUTION_TAPS * 2,
                "GDN convolution weight");
   requireBytes(decay, uint64_t{shape.valueHeads} * sizeof(float), "GDN decay weight");
-  requireBytes(timeBias, uint64_t{shape.valueHeads} * 2, "GDN time bias");
+  requireBytes(timeBias, uint64_t{shape.valueHeads} * sizeof(float), "GDN time bias");
 }
 
 // The fp32 decay and bf16 beta gates of `rows` rows of value heads.

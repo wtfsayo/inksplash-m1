@@ -29,13 +29,16 @@ void RoPE::addTables(
     metal::MetalBuffer draftInverseFrequencies,
     metal::MetalBuffer targetCosine, metal::MetalBuffer targetSine,
     metal::MetalBuffer draftCosine, metal::MetalBuffer draftSine,
-    RopeTableParams rows, uint32_t maximumRows, uint32_t targetPairs) {
+    RopeTableParams rows, uint32_t maximumRows, uint32_t targetPairs, uint32_t draftPairs) {
   const std::string kernel = tableKernel("rope_build_tables", targetPairs);
   // A NoPE target's chunk whose rows the draft does not read builds nothing.
   if (!targetPairs) {
     rows.target_rows = 0;
     if (!rows.draft_rows) return;
   }
+  if (!draftPairs && !rows.draft_rows) draftPairs = SPLASH_DRAFT_ROPE_PAIRS;
+  if (draftPairs != 64 && draftPairs != 128) throw std::invalid_argument("unsupported draft RoPE pairs");
+  rows.draft_pairs = draftPairs;
   if ((!rows.target_rows && !rows.draft_rows) || rows.target_rows > maximumRows ||
       rows.draft_rows > maximumRows) {
     throw std::invalid_argument("invalid RoPE table row count");
@@ -43,13 +46,13 @@ void RoPE::addTables(
   if (!(rows.target_scale > 0.0F))
     throw std::invalid_argument("invalid target RoPE scale");
   const uint64_t targetTable = uint64_t{rows.target_rows} * targetPairs * sizeof(float);
-  const uint64_t draftTable = uint64_t{rows.draft_rows} * SPLASH_DRAFT_ROPE_PAIRS * sizeof(float);
+  const uint64_t draftTable = uint64_t{rows.draft_rows} * draftPairs * sizeof(float);
   // Target rows carry three positions (t, h, w): Qwen3.5's M-RoPE.
   requireBytes(targetPositions, uint64_t{rows.target_rows} * 3 * sizeof(uint32_t), "target RoPE position");
   requireBytes(draftPositions, uint64_t{rows.draft_rows} * sizeof(uint32_t), "draft RoPE position");
   requireBytes(targetInverseFrequencies, rows.target_rows ? targetPairs * sizeof(float) : 0,
                "target inverse frequency");
-  requireBytes(draftInverseFrequencies, rows.draft_rows ? SPLASH_DRAFT_ROPE_PAIRS * sizeof(float) : 0,
+  requireBytes(draftInverseFrequencies, rows.draft_rows ? draftPairs * sizeof(float) : 0,
                "draft inverse frequency");
   requireBytes(targetCosine, targetTable, "target RoPE cosine");
   requireBytes(targetSine, targetTable, "target RoPE sine");
@@ -65,7 +68,7 @@ void RoPE::addTables(
   }
   const uint64_t elements =
       std::max<uint64_t>(uint64_t{rows.target_rows} * targetPairs,
-                         uint64_t{rows.draft_rows} * SPLASH_DRAFT_ROPE_PAIRS);
+                         uint64_t{rows.draft_rows} * draftPairs);
   graph.add(kernel,
             {std::move(targetPositions), std::move(draftPositions),
              std::move(targetInverseFrequencies),
@@ -104,16 +107,17 @@ void RoPE::addDraftRangeTables(metal::CommandGraph &graph,
                                metal::MetalBuffer draftInverseFrequencies,
                                metal::MetalBuffer draftCosine,
                                metal::MetalBuffer draftSine, uint32_t rows,
-                               uint32_t startPosition, uint32_t maximumRows) {
+                               uint32_t startPosition, uint32_t maximumRows, uint32_t draftPairs) {
   if (!rows || rows > maximumRows)
     throw std::invalid_argument("invalid RoPE table row count");
-  const uint64_t elements = uint64_t{rows} * SPLASH_DRAFT_ROPE_PAIRS;
-  requireBytes(draftInverseFrequencies, SPLASH_DRAFT_ROPE_PAIRS * sizeof(float), "draft inverse frequency");
+  if (draftPairs != 64 && draftPairs != 128) throw std::invalid_argument("unsupported draft RoPE pairs");
+  const uint64_t elements = uint64_t{rows} * draftPairs;
+  requireBytes(draftInverseFrequencies, draftPairs * sizeof(float), "draft inverse frequency");
   requireBytes(draftCosine, elements * sizeof(float), "draft RoPE cosine");
   requireBytes(draftSine, elements * sizeof(float), "draft RoPE sine");
   graph.add("rope_build_draft_range_tables",
             {std::move(draftInverseFrequencies), std::move(draftCosine), std::move(draftSine)},
-            RopeRangeParams{rows, startPosition}, {(elements + 255) / 256, 1, 1}, {256, 1, 1});
+            RopeRangeParams{rows, startPosition, draftPairs}, {(elements + 255) / 256, 1, 1}, {256, 1, 1});
 }
 
 } // namespace splash::ops

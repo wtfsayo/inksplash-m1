@@ -46,7 +46,7 @@ QwenMixerWeights readQwenMixer(WeightFile &file, const BlockTargetFormat &format
                                         "GDN decay bytes"),
       "gdn-decay");
   gdn.timeBias = file.section(
-      checkedMultiply<WeightStoreError>(target.gdnValueHeads, kBFloat16Bytes,
+      checkedMultiply<WeightStoreError>(target.gdnValueHeads, kFloat32Bytes,
                                         "GDN time bias bytes"),
       "gdn-time-bias");
   gdn.mixerNorm = format.norm(file, target.gdnHeadDimension, "gdn-norm");

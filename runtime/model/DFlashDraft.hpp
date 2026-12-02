@@ -110,6 +110,7 @@ struct DFlashDraftLayout final {
   // first targetLayerCount of targetLayers, targetHiddenSize() values a row.
   std::array<uint32_t, ExecutionLimits::maximumDraftTargetLayers> targetLayers{};
   uint32_t targetLayerCount = 0;
+  bool finalNormFeature = false;
 
   [[nodiscard]] constexpr DraftStateLayout stateLayout() const noexcept {
     return {layers, kvHeads, attentionHeadDimension, hiddenSize};
@@ -118,7 +119,9 @@ struct DFlashDraftLayout final {
     return {targetLayers.data(), targetLayerCount};
   }
   // A row of the target rows it reads: one of hiddenSize values per layer.
-  [[nodiscard]] constexpr uint32_t targetHiddenSize() const noexcept { return hiddenSize * targetLayerCount; }
+  [[nodiscard]] constexpr uint32_t targetHiddenSize() const noexcept {
+    return hiddenSize * (targetLayerCount + (finalNormFeature ? 1u : 0u));
+  }
   [[nodiscard]] constexpr ops::DraftAttentionShape attentionShape() const noexcept {
     return {hiddenSize, dynamicSize, qkvSize, attentionSize,
             attentionSize / attentionHeadDimension, kvHeads,
@@ -141,7 +144,8 @@ struct DFlashDraftLayout final {
 // selector are those the kernels are built for.
 [[nodiscard]] DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint32_t layers,
                                             uint32_t intermediateSize, float rotaryTheta,
-                                            std::span<const uint32_t> targetLayers);
+                                            std::span<const uint32_t> targetLayers, uint32_t queryHeads = 32,
+                                            uint32_t kvHeads = 8, uint32_t headDimension = 128);
 
 struct DFlashDecodeBuffers final {
   ops::LinearScratch linearScratch{};

@@ -36,7 +36,7 @@ public:
                               const NormWeights &weight, metal::MetalBuffer output,
                               uint32_t width, uint32_t rows,
                               LinearScratch scratch = {},
-                              LinearInput layout = LinearInput::Plain);
+                              LinearInput layout = LinearInput::Plain, bool tableOnly = false);
 };
 
 } // namespace splash::ops

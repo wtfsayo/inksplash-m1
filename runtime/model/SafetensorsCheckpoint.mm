@@ -100,8 +100,32 @@ void indexShard(WeightSource &file, TensorIndex &tensors, uint64_t &metadataByte
 // The .safetensors shards of directory, in name order.
 std::vector<std::filesystem::path> shardPaths(const std::filesystem::path &directory) {
   std::vector<std::filesystem::path> paths;
+  const auto indexPath = directory / "model.safetensors.index.json";
+  if (std::filesystem::exists(indexPath)) {
+    if (std::filesystem::file_size(indexPath) > kMaxMetadataBytes)
+      throw WeightStoreError("safetensors index exceeds metadata bounds");
+    NSData *data = [NSData dataWithContentsOfFile:@(indexPath.c_str())];
+    NSDictionary *index = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![index isKindOfClass:[NSDictionary class]] ||
+        ![index[@"weight_map"] isKindOfClass:[NSDictionary class]] || ![index[@"weight_map"] count])
+      throw WeightStoreError("invalid safetensors weight map");
+    for (id value in [index[@"weight_map"] allValues]) {
+      if (![value isKindOfClass:[NSString class]]) throw WeightStoreError("invalid safetensors shard name");
+      const char *name = [value UTF8String];
+      if (!name) throw WeightStoreError("invalid safetensors shard name");
+      const std::filesystem::path shard(name);
+      if (shard.empty() || shard.filename() != shard || shard.extension() != ".safetensors" ||
+          shard == "model.fp32norms.safetensors")
+        throw WeightStoreError("invalid safetensors shard name");
+      paths.push_back(directory / shard);
+    }
+    std::sort(paths.begin(), paths.end());
+    paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
+    if (paths.size() > 1024) throw WeightStoreError("too many source shards");
+    return paths;
+  }
   for (const auto &entry : std::filesystem::directory_iterator(directory))
-    if (entry.path().extension() == ".safetensors") {
+    if (entry.path().extension() == ".safetensors" && entry.path().filename() != "model.fp32norms.safetensors") {
       if (paths.size() == 1024) throw WeightStoreError("too many source shards");
       paths.push_back(entry.path());
     }
@@ -127,6 +151,22 @@ SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &direct
         indexShard(*file, impl_->tensors, metadataBytes);
         impl_->files.push_back(std::move(file));
       }
+    }
+    // The sidecar preserves the FP32 norm values whose shard copies MLX rounded to BF16.
+    const auto sidecar = directory / "model.fp32norms.safetensors";
+    if (std::filesystem::exists(sidecar)) {
+      auto file = std::make_unique<WeightSource>(sidecar);
+      TensorIndex norms;
+      indexShard(*file, norms, metadataBytes);
+      for (auto &[name, tensor] : norms) {
+        constexpr std::string_view prefix = "fp32_norm.";
+        const auto found = name.starts_with(prefix) ? impl_->tensors.find(name.substr(prefix.size()))
+                                                    : impl_->tensors.end();
+        if (found == impl_->tensors.end() || found->second.shape != tensor.shape || tensor.dtype != "F32")
+          throw WeightStoreError("invalid fp32 norm sidecar tensor: " + name);
+        found->second = std::move(tensor);
+      }
+      impl_->files.push_back(std::move(file));
     }
   }
 }

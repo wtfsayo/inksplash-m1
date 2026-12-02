@@ -1334,7 +1334,7 @@ struct Runtime::Impl {
         {.target_rows = targetRows,
          .draft_rows = draftRows,
          .target_scale = geometry.target.ropeScaling.attentionFactor()},
-        kPrefillRows, geometry.target.rotaryPairs);
+        kPrefillRows, geometry.target.rotaryPairs, geometry.draftRotaryPairs());
   }
 
   // A constrained lane keeps its final prompt row, which prefill leaves at
@@ -2028,7 +2028,7 @@ struct Runtime::Impl {
     } else {
       ops::RoPE::addDraftRangeTables(graph, p(PrefillTensor::DraftInverseFrequencies),
                                      p(PrefillTensor::DraftRopeCos), p(PrefillTensor::DraftRopeSin),
-                                     rebuild.rows, rebuild.begin, kPrefillRows);
+                                     rebuild.rows, rebuild.begin, kPrefillRows, geometry.draftRotaryPairs());
       std::get<DFlashDraft>(draftModel).addContextRebuild(graph, draftPrefillBuffers(*prefillArena, 0),
           states.window(lane), states.draft(lane), rebuild.rows, rebuild.begin);
     }
@@ -4864,6 +4864,7 @@ ModelTelemetry Runtime::telemetry() const noexcept {
 std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model) {
   return std::visit(
       [](const auto &weights) {
+        if (weights.layout.manifoldStreams) return std::vector<ops::SwiGluProjections>{};
         std::vector<ops::SwiGluProjections> layers;
         for (const auto &layer : weights.layers) {
           const std::optional<ops::SwiGluProjections> dense = denseFfn(layer);

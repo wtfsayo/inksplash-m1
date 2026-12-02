@@ -16,6 +16,7 @@
 #include "TestModel.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "model/RopeScaling.hpp"
+#include "model/SenseNovaLoop.hpp"
 #include "model/WeightStore.hpp"
 
 #include <algorithm>
@@ -37,6 +38,26 @@ using namespace splash;
 using test::rejects;
 using test::require;
 namespace test_gguf = test::gguf;
+
+void testSenseNovaSchedule() {
+  constexpr model::SenseNovaLoopLayout layout;
+  constexpr auto schedule = layout.schedule;
+  require(schedule.valid() && schedule.visits() == 56 && layout.weightLayers() == 32,
+          "SenseNova loop dimensions differ");
+  uint32_t attention = 0, gdn = 0;
+  for (uint32_t visit = 0; visit < schedule.visits(); ++visit) {
+    const uint32_t physical = visit < 4 ? visit : visit < 52 ? 4 + (visit - 4) % 24 : visit - 24;
+    require(schedule.weightLayer(visit) == physical, "loop visit maps to another weight layer");
+    if (schedule.attention(visit))
+      require(schedule.slot(visit) == attention++, "attention visit shares a state slot");
+    else
+      require(schedule.slot(visit) == gdn++, "GDN visit shares a state slot");
+  }
+  require(attention == 14 && gdn == 42, "loop state slot counts differ");
+  require(schedule.weightLayer(3) == 3 && schedule.weightLayer(27) == 27 &&
+              schedule.weightLayer(51) == 27 && schedule.weightLayer(54) == 30,
+          "draft capture positions map to the wrong visits");
+}
 
 // An upstream model as its assembly records it: model.json, the target's
 // config.json and the draft's.
@@ -99,12 +120,26 @@ void refuses(const SourceModel &model, std::string_view error, const std::string
 // Each family's MLX config and draft config make its descriptor, with the
 // vision tower when the record names one.
 void testFamilies(const std::filesystem::path &fixtures) {
+  const SourceModel sense = mlxModel(fixtures, "sensenova-loop-9b");
+  const model::ModelDescriptor senseDescriptor = inspect(sense);
+  const auto &senseDraft = std::get<model::DFlashDraftLayout>(senseDescriptor.draft);
+  require(std::holds_alternative<model::SenseNovaLoopLayout>(senseDescriptor.target) &&
+              senseDescriptor.stateLayout.target.layers == 42 && senseDescriptor.targetKvLayout.attentionLayers == 14 &&
+              senseDraft.finalNormFeature && senseDraft.targetHiddenSize() == 20480 &&
+              senseDraft.kvHeads == 4 && senseDraft.attentionHeadDimension == 256 &&
+              senseDescriptor.ropeScaling.factor == 2.0 &&
+              senseDescriptor.ropeScaling.originalContextTokens == 262144,
+          "SenseNova config did not produce its execution and draft geometry");
+  refuses(sense.with(&SourceModel::config, R"("eval_count": 2)", R"("eval_count": 3)"),
+          "loop_settings eval_count mismatch", "another SenseNova loop count was accepted");
+  refuses(sense.with(&SourceModel::config, R"("iterations": 20)", R"("iterations": 19)"),
+          "mhc iterations mismatch", "another SenseNova router was accepted");
   const SourceModel dense = mlxModel(fixtures, "qwen3.8-27b");
   const model::ModelDescriptor denseDescriptor = inspect(dense);
   require(denseDescriptor.name == "community/fine-tune" &&
               std::holds_alternative<model::Qwen3_8Layout>(denseDescriptor.target) &&
               denseDescriptor.targetSource == model::TargetSource::Safetensors && !denseDescriptor.hasVision() &&
-              denseDescriptor.draft == test::qwen3_8Draft(),
+              denseDescriptor.draft == model::DraftLayout{test::qwen3_8Draft()},
           "an MLX Qwen3.8-27B made another descriptor");
   // The sources' identity is the digest of the record naming them.
   require(denseDescriptor.sourceIdentity == model::weightDigest(dense.record) &&
@@ -119,7 +154,7 @@ void testFamilies(const std::filesystem::path &fixtures) {
       inspect(moe.with(&SourceModel::record, R"("none")", R"("safetensors")"));
   require(std::holds_alternative<model::Qwen3_6MoeLayout>(moeDescriptor.target) &&
               moeDescriptor.visionSource == model::VisionSource::Safetensors &&
-              moeDescriptor.draft == test::qwen3_6MoeDraft(),
+              moeDescriptor.draft == model::DraftLayout{test::qwen3_6MoeDraft()},
           "an MLX Qwen3.6-35B-A3B made another descriptor");
   // Qwen3.5-122B-A10B's model type is the Qwen3.6-35B-A3B's: its sizes
   // name its family (describeSourceModel).
@@ -128,14 +163,14 @@ void testFamilies(const std::filesystem::path &fixtures) {
   require(largeMoeDescriptor.target == model::TargetLayout{model::kQwen3_5_122BLayout} &&
               largeMoeDescriptor.visionSource == model::VisionSource::Safetensors &&
               largeMoeDescriptor.vision.outputHiddenSize == 3072 &&
-              largeMoeDescriptor.draft == test::qwen3_5_122BDraft(),
+              largeMoeDescriptor.draft == model::DraftLayout{test::qwen3_5_122BDraft()},
           "an MLX Qwen3.5-122B-A10B made another descriptor");
   // Qwen3.8-Flash-Next's GGUF config, with its draft's.
   const model::ModelDescriptor flashDescriptor =
       inspect(mlxModel(fixtures, "qwen3.8-flash-next").with(&SourceModel::record, R"("mlx-affine")", R"("gguf")"));
   require(std::holds_alternative<model::Qwen4ExpLayout>(flashDescriptor.target) &&
               flashDescriptor.targetSource == model::TargetSource::Gguf &&
-              flashDescriptor.draft == test::flashNextDraft(),
+              flashDescriptor.draft == model::DraftLayout{test::flashNextDraft()},
           "a GGUF Qwen3.8-Flash-Next made another descriptor");
   // Its KV pages also hold the QSA indexer's pooled keys and its states the
   // PLE convolution's history and the indexer's pending keys, which another
@@ -174,7 +209,7 @@ void testFamilies(const std::filesystem::path &fixtures) {
                       .with(&SourceModel::draft, R"("intermediate_size": 17408)", R"("intermediate_size": 8192)")
                       .with(&SourceModel::draft, R"("rope_theta": 10000000)", R"("rope_theta": 1000000)")
                       .with(&SourceModel::draft, "61\n", "61,\n      63\n"))
-                  .draft == model::draftLayout(5120, 248320, 3, 8192, 1e6F, ownLayers),
+                  .draft == model::DraftLayout{model::draftLayout(5120, 248320, 3, 8192, 1e6F, ownLayers)},
           "a draft's own sizes were not its descriptor's");
   // The model type names the family; the sizes every source's config states
   // tell its target from other models of the architecture, which Splash does
@@ -242,6 +277,17 @@ void testOneRulePerValue(const std::filesystem::path &fixtures) {
   static_cast<void>(
       inspect(source.with(&SourceModel::config, R"("rope_theta": 10000000)", R"("rope_theta": 1e7)")
                   .with(&SourceModel::draft, R"("block_size": 8)", R"("block_size": 8.0)")));
+  const SourceModel alternateDraft =
+      source.with(&SourceModel::draft, R"("num_attention_heads": 32)", R"("num_attention_heads": 16)")
+          .with(&SourceModel::draft, R"("num_key_value_heads": 8)", R"("num_key_value_heads": 4)")
+          .with(&SourceModel::draft, R"("head_dim": 128)", R"("head_dim": 256)")
+          .with(&SourceModel::draft, R"("dtype": "bfloat16")",
+                R"("target_feature_sources": [5, 19, 33, 47, 61, "final_postnorm"], "dtype": "bfloat16")");
+  const auto alternateLayout = std::get<model::DFlashDraftLayout>(inspect(alternateDraft).draft);
+  require(alternateLayout.kvHeads == 4 && alternateLayout.attentionHeadDimension == 256 &&
+              alternateLayout.attentionSize == 4096 && alternateLayout.qkvSize == 6144 &&
+              alternateLayout.finalNormFeature && alternateLayout.targetHiddenSize() == 6 * 5120,
+          "draft attention geometry or final feature was not read from the configuration");
   // Transformers also reads the rope type from the older `type` key.
   static_cast<void>(
       inspect(source.with(&SourceModel::config, R"("rope_type": "default")", R"("type": "default")")));
@@ -284,7 +330,7 @@ void testOneRulePerValue(const std::filesystem::path &fixtures) {
            {&SourceModel::draft, R"("rope_theta": 10000000)", R"("rope_theta": -1)",
             "a DFlash2 draft's rotary theta is positive"},
            {&SourceModel::draft, R"("num_attention_heads": 32)", R"("num_attention_heads": 16)",
-            "draft config num_attention_heads mismatch: checkpoint 16, runtime 32"},
+            "unsupported DFlash2 attention geometry"},
            {&SourceModel::draft, R"("selector_top_k": 16)", R"("selector_top_k": 8)",
             "draft config dflash_config selector_top_k mismatch"},
            {&SourceModel::draft, R"("selector_top_k": 16)",
@@ -599,7 +645,7 @@ void testPrunedExperts(const std::filesystem::path &fixtures) {
   };
   const model::ModelDescriptor pruned = inspect(flashWith(256));
   require(pruned.valid() && pruned.target == withExperts(model::Qwen4ExpLayout{}, 256) &&
-              pruned.draft == test::flashNextDraft(),
+              pruned.draft == model::DraftLayout{test::flashNextDraft()},
           "a pruned Qwen3.8-Flash-Next GGUF was not described as its family with its experts");
   for (const uint32_t experts : {16U, 512U})
     require(inspect(flashWith(experts)).target == withExperts(model::Qwen4ExpLayout{}, experts),
@@ -685,7 +731,8 @@ struct GgufHeaders final {
 GgufHeaders ggufHeaders(const model::QwenTargetDimensions &layout) {
   gguf_fixtures::TensorTypes types;
   for (const char *name :
-       {"token_embd.weight", "output.weight", "attn_qkv.weight", "attn_gate.weight", "ssm_out.weight",
+       {"token_embd.weight", "output.weight", "attn_qkv.weight", "attn_gate.weight", "attn_qkv_gate.weight",
+        "ssm_beta_alpha.weight", "ssm_out.weight",
         "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "ffn_gate.weight", "ffn_up.weight",
         "ffn_down.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight",
         "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight", "hc_attn_down.weight",
@@ -745,6 +792,21 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
   require(check("gguf", "none", kDenseGgufConfig, denseHeaders, dense.draft) == "Qwen3.8-27B" &&
               check("gguf", "none", kMoeGgufConfig, moeHeaders, std::nullopt) == "Qwen3.6-35B-A3B",
           "a GGUF's derived config and headers were not found to be its family");
+  const SourceModel sense = mlxModel(fixtures, "sensenova-loop-9b");
+  GgufHeaders senseHeaders = ggufHeaders(model::SenseNovaLoopLayout{});
+  senseHeaders.tensors.front().push_back({"blk.56.mtp_extra.weight", {64}, model::ggml::kF32, {}});
+  require(check("gguf", "none", sense.config, senseHeaders, sense.draft) == "SenseNova-Loop-9B",
+          "SenseNova GGUF header was not accepted");
+  rejects([&] {
+    static_cast<void>(check("gguf", "none", sense.config,
+                            senseHeaders.with(test_gguf::uint32Key("sensenova_loop.loop.count", 3)), sense.draft));
+  }, "loop.count", "SenseNova GGUF with another loop count was accepted");
+  const auto wrongRouter = senseHeaders.changed([](test_gguf::Tensor &tensor) {
+    if (tensor.name == "blk.4.hc_attn_fn.weight") tensor.dims = {8, 8192};
+    return true;
+  });
+  rejects([&] { static_cast<void>(check("gguf", "none", sense.config, wrongRouter, sense.draft)); },
+          "unexpected shape for blk.4.hc_attn_fn.weight", "a transposed manifold router was accepted");
   // A split GGUF's headers, each part's under its name; a part alone is not
   // the target.
   require(check("gguf", "none", kMoeGgufConfig, moeHeaders.split(3), std::nullopt) == "Qwen3.6-35B-A3B",
@@ -986,7 +1048,7 @@ void testFlint(const std::filesystem::path &fixtures) {
   const model::ModelDescriptor descriptor = inspect(flint);
   const auto *layout = std::get_if<model::FlintLayout>(&descriptor.target);
   require(layout && descriptor.targetSource == model::TargetSource::Gguf && descriptor.family() == "Flint" &&
-              layout->maskToken == 150019 && descriptor.draft == test::flintDraft() && descriptor.valid(),
+              layout->maskToken == 150019 && descriptor.draft == model::DraftLayout{test::flintDraft()} && descriptor.valid(),
           "a GGUF Flint made another descriptor");
   // Its 35 sliding layers read a window of the 512 keys before a row's, its
   // 14 others every key, the 49 attention layers' K/V in one page.
@@ -1038,6 +1100,7 @@ void testFlint(const std::filesystem::path &fixtures) {
 
 int main(int argc, char **argv) {
   try {
+    testSenseNovaSchedule();
     if (argc != 2) throw std::invalid_argument("usage: model-configuration FIXTURES");
     testFamilies(argv[1]);
     testSources();

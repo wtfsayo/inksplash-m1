@@ -277,6 +277,14 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b,
   requireBytes(b.input, rows * k * 2, "projection input");
   requireBytes(b.output, rows * n * elementBytes(selected.destination()), "projection output");
   if (w.epilogue == LinearEpilogue::Residual) requireBytes(b.residual, rows * n * 2, "projection residual");
+  if (b.manifoldStreamCount) {
+    if (selected.configuration().tile != LinearTile::GgufRegister || !selected.configuration().fp32Table ||
+        w.epilogue != LinearEpilogue::None || b.manifoldStreamCount > 4)
+      throw std::invalid_argument("manifold merge requires an Apple7/8 register projection");
+    requireBytes(b.manifoldStreams, uint64_t{w.rows} * n * b.manifoldStreamCount * 4, "manifold streams");
+    requireBytes(b.manifoldCoefficients, uint64_t{w.rows} * (b.manifoldStreamCount +
+                 b.manifoldStreamCount * b.manifoldStreamCount) * 4, "manifold coefficients");
+  }
   requireBytes(b.gateScratch, selected.gateScratchBytes(), "projection gate scratch");
   const LinearScratchSize scratch = selected.scratchSize();
   requireBytes(b.scratch.input, scratch.input, "projection scratch table");

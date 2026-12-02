@@ -822,6 +822,46 @@ ModelDescriptor writeBlockModel(const std::filesystem::path &root, const Layout 
     return descriptor;
 }
 
+// The second pass shares physical layers, not their recurrent state. The flat
+// mlx-lm names and prefixed FP32 sidecar must agree down to the stored bits.
+void testLoopCheckpoint(MetalBackend &backend, const std::filesystem::path &root) {
+    auto target = syntheticTarget<splash::model::SenseNovaLoopLayout>();
+    auto tensors = splash::test::mlxTargetTensors(target, [](const std::string &) { return std::pair{4U, 64U}; });
+    target.physicalLayers = target.layers;
+    target.schedule = {.weightLayers = target.physicalLayers, .first = 0, .end = 4, .passes = 2};
+    target.layers = target.schedule.visits();
+    target.manifoldFirstLayer = target.schedule.first;
+    target.manifoldEndLayer = target.schedule.end;
+    const float norm = 1.5f + 0x1p-15f;
+    std::vector<SyntheticTensor> sidecar;
+    for (auto &tensor : tensors) {
+        tensor.name.erase(0, std::string_view("language_model.").size());
+        if (!tensor.name.ends_with("self_attn.q_norm.weight") && !tensor.name.ends_with("self_attn.k_norm.weight"))
+            continue;
+        auto &weight = sidecar.emplace_back("fp32_norm." + tensor.name, "F32", tensor.shape);
+        weight.data.resize(target.attentionHeadDimension * sizeof(norm));
+        for (size_t offset = 0; offset < weight.data.size(); offset += sizeof(norm))
+            std::memcpy(weight.data.data() + offset, &norm, sizeof(norm));
+    }
+    const uint64_t streams = target.manifoldStreams, coefficients = streams * (streams + 2);
+    for (uint32_t layer = 0; layer < target.physicalLayers; ++layer) {
+        const std::string prefix = "model.layers." + std::to_string(layer) + ".";
+        for (const char *router : {"mhc_attn", "mhc_ffn"}) {
+            tensors.push_back({prefix + router + ".weight", "F32", {coefficients, streams * target.hiddenSize}});
+            tensors.push_back({prefix + router + ".bias", "F32", {coefficients}});
+        }
+    }
+    const auto descriptor = writeBlockModel(root, target, tensors);
+    splash::test::writeSyntheticShard(root / "target/model.fp32norms.safetensors", sidecar);
+    const auto model = loadModel(backend, root, descriptor);
+    const auto &weights = std::get<splash::model::SenseNovaLoopWeights>(model.target);
+    const auto &attention = std::get<QwenAttentionWeights>(weights.layers.at(3).mixer);
+    require(weights.layers.size() == 4 && descriptor.stateLayout.target.layers == 6 &&
+                descriptor.targetKvLayout.attentionLayers == 2, "loop checkpoint duplicated weights or shared visit state");
+    require(attention.queryNorm.float32 && static_cast<const float *>(attention.queryNorm.buffer.contents())[0] == norm,
+            "loop checkpoint recentered or rounded the FP32 sidecar");
+}
+
 // An MLX target loads as block images: each quantized module in the format of
 // its tensors, GDN alpha and beta of two formats as F32, bf16 norms and
 // grouped GDN value heads, and streamableWeights plans the bytes it loads. A
@@ -843,12 +883,30 @@ void testSyntheticBlockModel(MetalBackend &backend, const std::filesystem::path 
         const auto [bits, group] = formats.at(name);
         return quant_affine_format_of(bits, group);
     };
-    const ModelDescriptor descriptor =
-        writeBlockModel(root, target, splash::test::mlxTargetTensors(target, bitsAndGroup));
+    auto tensors = splash::test::mlxTargetTensors(target, bitsAndGroup);
+    for (auto &tensor : tensors) {
+        if (tensor.name == "language_model.model.layers.0.linear_attn.dt_bias") {
+            const float value = 1.0f + 0x1p-10f;
+            tensor.data.resize(target.gdnValueHeads * sizeof(float));
+            for (uint32_t i = 0; i < target.gdnValueHeads; ++i)
+                std::memcpy(tensor.data.data() + i * sizeof(float), &value, sizeof(float));
+        } else if (tensor.name == "language_model.model.layers.1.linear_attn.dt_bias") {
+            tensor.data.resize(target.gdnValueHeads * sizeof(uint16_t));
+            for (uint32_t i = 0; i < target.gdnValueHeads; ++i) {
+                tensor.data[2 * i] = 0xc0;
+                tensor.data[2 * i + 1] = 0x3f;
+            }
+        }
+    }
+    const ModelDescriptor descriptor = writeBlockModel(root, target, tensors);
     const uint64_t planned = splash::model::streamableWeights(root, descriptor, {}).loadedBytes;
     auto model = loadModel(backend, root, descriptor);
     const auto &weights = std::get<Qwen3_8Weights>(model.target);
     const auto &gdn = std::get<QwenGdnWeights>(weights.layers[0].mixer);
+    const auto &gdnBf16 = std::get<QwenGdnWeights>(weights.layers[1].mixer);
+    require(static_cast<const float *>(gdn.timeBias.contents())[0] == 1.0f + 0x1p-10f &&
+                static_cast<const float *>(gdnBf16.timeBias.contents())[0] == 1.5f,
+            "GDN time bias did not preserve F32 or widen BF16 exactly");
     require(segmentFormats(gdn.inputProjection) ==
                 std::vector<uint32_t>{format("in_proj_qkv"), format("in_proj_z"),
                                       splash::ops::QuantizedSegment::kFloat32} &&
@@ -1105,6 +1163,7 @@ int main(int argc, const char *argv[]) {
         MetalBackend production(argv[2]);
         testSyntheticModel(production, temporary.path() / "model");
         testSyntheticBlockModel(production, temporary.path() / "block-model");
+        testLoopCheckpoint(production, temporary.path() / "loop-model");
         testSyntheticBlockMoeModel(production, temporary.path() / "block-moe-model");
         for (const auto checkpoint : {splash::test::FloatCheckpoint::ModelOptimizer,
                                       splash::test::FloatCheckpoint::CompressedTensors}) {

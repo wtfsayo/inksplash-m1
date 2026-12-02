@@ -5,6 +5,11 @@
 #include "metal/kernels/common/rms_inverse.h"
 #include "metal/kernels/common/sgmatrix.h"
 
+// The groups a (lane, KV head) deals its ring to: SPLASH_DRAFT_ATTENTION_SPLITS, or the including geometry's.
+#ifndef SPLASH_DRAFT_SPLITS
+#define SPLASH_DRAFT_SPLITS SPLASH_DRAFT_ATTENTION_SPLITS
+#endif
+
 inline void draft_conv_phase(device const bfloat *input,
                              device const bfloat *dynamic,
                              device const bfloat *base,
@@ -194,7 +199,7 @@ inline void draft_attention_split_phase(
   constexpr ushort M = SPLASH_DRAFT_ATTENTION_ROWS, N = 128,
                    D = SPLASH_DRAFT_HEAD_DIMENSION, TileK = 64;
   constexpr uint Rows = SPLASH_DRAFT_QUERY_ROWS, Window = SPLASH_DRAFT_SLIDING_WINDOW,
-                 Splits = SPLASH_DRAFT_ATTENTION_SPLITS;
+                 Splits = SPLASH_DRAFT_SPLITS;
   uint common_start =
       cache_length >= Window - 1 ? cache_length - (Window - 1) : 0;
   uint old_count = cache_length - common_start;
@@ -277,7 +282,7 @@ inline void draft_attention_split_phase(
                                ? key - physical_start
                                : key + Window - physical_start;
         bool valid = logical_key < old_count && logical_key >= hidden_prefix;
-        float score = score_storage[matrix_row * N + column] * 0.08838834765f;
+        float score = score_storage[matrix_row * N + column] * (D == 128 ? 0.08838834765f : 0.0625f);
         local_scores[i] = valid ? score : -INFINITY;
         tile_max = max(tile_max, local_scores[i]);
       }
@@ -372,7 +377,7 @@ inline void draft_attention_split_phase(
       ushort matrix_row = batch + simd_group;
       float score = lane < CurrentN
                         ? current_raw_scores[matrix_row * CurrentN + lane] *
-                              0.08838834765f
+                              (D == 128 ? 0.08838834765f : 0.0625f)
                         : -INFINITY;
       float tile_max = simd_max(score);
       float next_max = max(row_max[matrix_row], tile_max);
@@ -443,7 +448,7 @@ inline void draft_attention_reduce_phase(device const float *partials,
   constexpr uint M = SPLASH_DRAFT_ATTENTION_ROWS, D = SPLASH_DRAFT_HEAD_DIMENSION,
                  Rows = SPLASH_DRAFT_QUERY_ROWS,
                  QHeads = SPLASH_DRAFT_QUERY_HEADS, Stride = M * D + 2 * M,
-                 Splits = SPLASH_DRAFT_ATTENTION_SPLITS;
+                 Splits = SPLASH_DRAFT_SPLITS;
   constexpr uint Chunk = D / 8;
   uint row = thread_index / 8;
   uint dim = (thread_index % 8) * Chunk;
@@ -557,7 +562,7 @@ kernel void draft_attention_bf16_split(
   device float *partials =
       reinterpret_cast<device float *>(queries +
                                        params.lanes * Rows * Attention) +
-      ((batch * KVHeads + group.x) * SPLASH_DRAFT_ATTENTION_SPLITS + group.z) *
+      ((batch * KVHeads + group.x) * SPLASH_DRAFT_SPLITS + group.z) *
           PartialFloats;
   threadgroup float workspace[AttentionM * AttentionN + 3 * AttentionM];
   draft_attention_split_phase(
@@ -587,12 +592,14 @@ kernel void draft_attention_bf16_reduce(
   device const float *partials =
       reinterpret_cast<device const float *>(queries +
                                              params.lanes * Rows * Attention) +
-      (batch * KVHeads + group.x) * SPLASH_DRAFT_ATTENTION_SPLITS *
+      (batch * KVHeads + group.x) * SPLASH_DRAFT_SPLITS *
           PartialFloats;
   draft_attention_reduce_phase(partials, queries + batch * Rows * Attention,
                                group.x, thread_index);
 }
 
+// DSpark shares this compilation unit only with the default DFlash geometry.
+#if SPLASH_DRAFT_HEAD_DIMENSION == 128
 kernel void dspark_context_fusion(
     device const bfloat *captured [[buffer(0)]],
     device const bfloat *fuse [[buffer(1)]],
@@ -1008,3 +1015,4 @@ kernel void dspark_commit_store_segmented(
   if (row >= popcount(retained[0])) return;
   dspark_segmented_store(segments, params, keys, values, row, (group % 4) * 256 + tid);
 }
+#endif

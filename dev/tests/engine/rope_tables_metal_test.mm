@@ -116,6 +116,14 @@ constexpr uint32_t kCanary = 0xa5a5a5a5U;
 // canaries.
 void checkTreeTables(metal::MetalBackend &backend, const RotaryLayout &rotary) {
   constexpr uint32_t kCap = SPLASH_TARGET_VERIFY_ROWS, kSteps = 160;
+  if (!rotary.pairs) {
+    // A NoPE target has no frequencies or output tables, even with live rows.
+    const auto step = stepOf({{262143, chain(8)}}, 8);
+    metal::CommandGraph graph;
+    ops::RoPE::addTreeTables(graph, {}, {}, step.anchors, {}, {}, {}, step.rows, 1.0F, 0);
+    require(graph.empty(), rotary.name + ": encoded a tree table for a target without RoPE");
+    return;
+  }
   std::mt19937 random(rotary.pairs * 977 + static_cast<uint32_t>(rotary.scaling.factor * 10));
   std::uniform_int_distribution<uint32_t> anchors(0, 131071 - kCap);
   std::vector<Step> steps;
@@ -244,18 +252,18 @@ void checkLayoutPastRows(metal::MetalBackend &backend) {
 
 // The draft's rows alone, as a decode step's cycle start builds them: no
 // target buffer, the draft's rows as a build of both kinds holds them.
-void checkDraftOnly(metal::MetalBackend &backend) {
+void checkDraftOnly(metal::MetalBackend &backend, uint32_t draftPairs) {
   constexpr uint32_t kRows = 64;
-  std::vector<float> draftFrequencies(SPLASH_DRAFT_ROPE_PAIRS), targetFrequencies(SPLASH_TARGET_ROPE_PAIRS);
-  for (uint32_t pair = 0; pair < SPLASH_DRAFT_ROPE_PAIRS; ++pair)
-    draftFrequencies[pair] = std::pow(1.0e6F, -float(pair) / SPLASH_DRAFT_ROPE_PAIRS);
+  std::vector<float> draftFrequencies(draftPairs), targetFrequencies(SPLASH_TARGET_ROPE_PAIRS);
+  for (uint32_t pair = 0; pair < draftPairs; ++pair)
+    draftFrequencies[pair] = std::pow(1.0e6F, -float(pair) / draftPairs);
   model::rotaryInverseFrequencies(1.0e7F, SPLASH_TARGET_ROPE_PAIRS, {}, targetFrequencies);
   std::vector<uint32_t> draftPositions(kRows), targetPositions(kRows * 3);
   for (uint32_t row = 0; row < kRows; ++row) {
     draftPositions[row] = 70000 + row * 3;
     std::fill_n(targetPositions.begin() + row * 3, 3, row);
   }
-  const uint64_t draftBytes = uint64_t{kRows} * SPLASH_DRAFT_ROPE_PAIRS * sizeof(float);
+  const uint64_t draftBytes = uint64_t{kRows} * draftPairs * sizeof(float);
   const uint64_t targetBytes = uint64_t{kRows} * SPLASH_TARGET_ROPE_PAIRS * sizeof(float);
   const metal::MetalBuffer draft = upload<uint32_t>(backend, draftPositions),
                            target = upload<uint32_t>(backend, targetPositions),
@@ -266,9 +274,9 @@ void checkDraftOnly(metal::MetalBackend &backend) {
     for (metal::MetalBuffer &table : *tables) table = test::sharedBuffer(backend, std::max(draftBytes, targetBytes));
   metal::CommandGraph graph;
   ops::RoPE::addTables(graph, target, draft, targetInverse, draftInverse, both[0], both[1], both[2], both[3],
-                       {.target_rows = kRows, .draft_rows = kRows, .target_scale = 1.0F}, kRows);
+                       {.target_rows = kRows, .draft_rows = kRows, .target_scale = 1.0F}, kRows, SPLASH_TARGET_ROPE_PAIRS, draftPairs);
   ops::RoPE::addTables(graph, {}, draft, {}, draftInverse, {}, {}, alone[2], alone[3],
-                       {.target_rows = 0, .draft_rows = kRows, .target_scale = 1.0F}, kRows);
+                       {.target_rows = 0, .draft_rows = kRows, .target_scale = 1.0F}, kRows, SPLASH_TARGET_ROPE_PAIRS, draftPairs);
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   for (uint32_t table : {2U, 3U})
     require(std::memcmp(both[table].contents(), alone[table].contents(), draftBytes) == 0,
@@ -324,7 +332,7 @@ int main(int argc, char **argv) {
     metal::MetalBackend backend(argv[1]);
     for (const RotaryLayout &rotary : rotaryLayouts()) checkTreeTables(backend, rotary);
     checkLayoutPastRows(backend);
-    checkDraftOnly(backend);
+    for (uint32_t pairs : {64u, 128u}) checkDraftOnly(backend, pairs);
     checkTreeTableBounds(backend);
     std::cout << "RoPE tables: PASS\n";
     return 0;

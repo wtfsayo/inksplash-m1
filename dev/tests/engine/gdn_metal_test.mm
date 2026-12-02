@@ -163,7 +163,7 @@ GdnPrefillBuffers randomPrefill(MetalBackend &backend, const GdnShape &shape,
       shared(backend, stateElements * 4, "state in"),
       shared(backend, uint64_t{convDim} * kTaps * 2, "conv weights"),
       shared(backend, valueHeads * 4, "a scale"),
-      shared(backend, valueHeads * 2, "dt bias"), {});
+      shared(backend, valueHeads * 4, "dt bias"), {});
 
   Random random(0x9E3779B97F4A7C15ULL ^ (uint64_t{valueHeads} << 32) ^ tokens);
   auto *packed = data<uint16_t>(buffers.packed);
@@ -183,13 +183,13 @@ GdnPrefillBuffers randomPrefill(MetalBackend &backend, const GdnShape &shape,
   for (uint64_t i = 0; i < uint64_t{kCarried} * convDim; ++i)
     convIn[i] = toBf16(random.gauss());
   auto *aScale = data<float>(buffers.decayWeights);
-  auto *dtBias = data<uint16_t>(buffers.timeBias);
+  auto *dtBias = data<float>(buffers.timeBias);
   for (uint32_t head = 0; head < valueHeads; ++head) {
     // Mostly gentle decays with one head at the reference's strongest
     // a_scale, whose decay underflows to zero for most tokens.
     const float unit = 0.5F * (random.unit() + 1.0F);
     aScale[head] = head % 11 == 7 ? -105.0F : -(0.05F + 8.0F * unit * unit);
-    dtBias[head] = toBf16(random.gauss());
+    dtBias[head] = head % 2 ? static_cast<float>(random.gauss()) : fromBf16(toBf16(random.gauss()));
   }
   auto *stateIn = data<float>(buffers.recurrentIn);
   for (uint64_t i = 0; i < stateElements; ++i)
@@ -230,7 +230,7 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
   const auto *convWeights = data<uint16_t>(buffers.convolutionWeights);
   const auto *convIn = data<uint16_t>(buffers.convolutionIn);
   const auto *aScale = data<float>(buffers.decayWeights);
-  const auto *dtBias = data<uint16_t>(buffers.timeBias);
+  const auto *dtBias = data<float>(buffers.timeBias);
   const auto *stateIn = data<float>(buffers.recurrentIn);
   submitPrefill(backend, buffers, shape, tokens, label);
 
@@ -298,7 +298,7 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
       require(std::fabs(fromBf16(beta[gate]) - refBeta) <= bf16Ulp(refBeta),
               label + "beta differs from the reference");
       const double x =
-          roundBf16(fromBf16(packedRow[aOffset + head]) + fromBf16(dtBias[head]));
+          roundBf16(fromBf16(packedRow[aOffset + head]) + dtBias[head]);
       const double softplus = std::log1p(std::exp(-std::fabs(x))) + std::max(x, 0.0);
       const uint16_t nearest = toBf16(softplus);
       const double low = std::exp(aScale[head] * fromBf16(nearest + 1));
@@ -784,7 +784,7 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, bool float32,
            {&GdnPrefillBuffers::keys, keyRows, 2, "GDN key"},
            {&GdnPrefillBuffers::values, valueRows, 2, "GDN value"},
            {&GdnPrefillBuffers::decayWeights, uint64_t{shape.valueHeads} * 4, 4, "GDN decay weight"},
-           {&GdnPrefillBuffers::timeBias, uint64_t{shape.valueHeads} * 2, 2, "GDN time bias"},
+           {&GdnPrefillBuffers::timeBias, uint64_t{shape.valueHeads} * 4, 4, "GDN time bias"},
            {&GdnPrefillBuffers::decay, uint64_t{tokens} * shape.valueHeads * 4, 4, "GDN decay"},
            {&GdnPrefillBuffers::beta, uint64_t{tokens} * shape.valueHeads * 2, 2, "GDN beta"},
            {&GdnPrefillBuffers::recurrentIn, state, stateElement, "GDN recurrent state"},
@@ -816,12 +816,19 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, bool float32,
                                 });
 }
 
-void run(const std::string &metallib) {
+void run(const std::string &metallib, bool timeBiasOnly) {
   MetalBackend backend(metallib);
   for (const GdnShape &shape : splash::test::familyGdnShapes()) {
     // The reference cases and the fp32 state's extents run norms of each
     // type the shape's families store; the other cases draw F32 ones.
     const std::vector<bool> norms = splash::test::familyNorms(shape);
+    if (timeBiasOnly) {
+      for (bool float32 : norms) {
+        bufferExtents(backend, shape, float32, GdnStateFormat::Float32);
+        for (uint32_t tokens : {1u, 37u}) runCase(backend, shape, tokens, float32);
+      }
+      continue;
+    }
     for (bool float32 : norms)
       bufferExtents(backend, shape, float32, GdnStateFormat::Float32);
     bufferExtents(backend, shape, true, GdnStateFormat::BFloat16);
@@ -844,12 +851,12 @@ void run(const std::string &metallib) {
 
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
-    if (argc != 2) {
-      std::cerr << "usage: gdn_metal_test <metallib>\n";
+    if (argc != 2 && (argc != 3 || std::string(argv[2]) != "time-bias")) {
+      std::cerr << "usage: gdn_metal_test <metallib> [time-bias]\n";
       return 2;
     }
     try {
-      run(argv[1]);
+      run(argv[1], argc == 3);
     } catch (const std::exception &error) {
       std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
       return 1;

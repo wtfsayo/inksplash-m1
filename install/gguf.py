@@ -350,7 +350,7 @@ def model_config(metadata, vision=None):
         fields["num_experts"] = "expert_count"
     text = {name: metadata.positive(arch + "." + key) for name, key in fields.items()}
     text.update(
-        num_hidden_layers=loaded_layers(metadata, arch),
+        num_hidden_layers=physical_layers(metadata, arch),
         model_type=architecture.model_type,
         vocab_size=len(metadata.require("tokenizer.ggml.tokens", list)),
     )
@@ -362,9 +362,36 @@ def model_config(metadata, vision=None):
         "model_type": architecture.model_type.removesuffix("_text"),
         "text_config": text,
     }
+    if arch == "sensenova_loop":
+        config["model_type"] = arch
+        config["loop_settings"] = {
+            "start": metadata.require(arch + ".loop.start", int),
+            "end": metadata.require(arch + ".loop.end", int),
+            "eval_count": metadata.require(arch + ".loop.count", int),
+        }
+        config["mhc"] = {
+            key: metadata.require(arch + ".mhc." + key, kind)
+            for key, kind in (("start", int), ("end", int), ("streams", int), ("iterations", int),
+                              ("fixed_identity", bool), ("pre_scale", float))
+        }
     if vision is not None:
         config["vision_config"] = vision_config(vision)
     return config
+
+
+def physical_layers(metadata, arch):
+    visits = loaded_layers(metadata, arch)
+    if arch != "sensenova_loop":
+        return visits
+    start = metadata.require(arch + ".loop.start", int)
+    end = metadata.require(arch + ".loop.end", int)
+    count = metadata.require(arch + ".loop.count", int)
+    if start < 0 or end <= start or count < 1:
+        raise ModelError("invalid GGUF loop settings")
+    layers = visits - (count - 1) * (end - start)
+    if end > layers:
+        raise ModelError("invalid GGUF loop layer count")
+    return layers
 
 
 def loaded_layers(metadata, arch):
@@ -608,6 +635,7 @@ class Architecture:
 # The GGUF text architectures Splash serves, by general.architecture.
 ARCHITECTURES = {
     "qwen35": Architecture("qwen3_5_text", moe=False),
+    "sensenova_loop": Architecture("qwen3_5_text", moe=False),
     "qwen35moe": Architecture("qwen3_5_moe_text", moe=True),
     "qwen4exp": Architecture("qwen4_exp_text", moe=True),
     "flint": Architecture(
