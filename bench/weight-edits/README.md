@@ -29,3 +29,5 @@ uv pip install --python .venv/bin/python mlx==0.32.4 mlx-lm==0.32.2 numpy==2.5.5
 ```
 
 Capture samples all 56 layer visits using the included prompts. Calibration folds channel scales into each feed-forward block's up and down projections before quantization. `--restore 8` gives eight physical layers a 6-bit down projection instead of 4-bit; repeated visits share one set of weights. `candidate/calibration.sqlite` records fit and held-out errors, and `candidate/assembly` is the model directory. No weights, generated replies or private sessions are distributed here.
+
+For the coding calibration, run `python3 code_corpus.py coding.json` and add `--corpus coding.json` to `capture.py`. This generates 16 examples from your Python standard library, not benchmark answers. The capture records the digest of the exact corpus used.

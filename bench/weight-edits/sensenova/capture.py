@@ -31,17 +31,18 @@ def capture(args, db):
     config = source_config(args.teacher)
     if config['quantization'] != {'group_size': 64, 'bits': 8, 'mode': 'affine'}:
         raise ValueError('capture requires the uniform 8-bit reference')
-    corpus = json.loads(CORPUS.read_bytes())
+    data = args.corpus.read_bytes()
+    corpus = json.loads(data)
     if not (2 <= args.prompts <= len(corpus) and 2 <= args.rows <= 16 and args.prompts * args.rows <= 128
             and args.rows <= args.tokens <= 256):
         raise ValueError('need 2..16 prompts, 2..16 rows, <=128 rows/visit and rows <= tokens <= 256')
     mx.set_default_device(mx.gpu if args.device == 'gpu' else mx.cpu)
     mx.set_cache_limit(256 << 20)
     model, tokenizer = load(str(args.teacher), trust_remote_code=True)
-    record(args, db, model, tokenizer, corpus)
+    record(args, db, model, tokenizer, corpus, hashlib.sha256(data).hexdigest())
 
 
-def record(args, db, model, tokenizer, corpus):
+def record(args, db, model, tokenizer, corpus, corpus_sha256):
     width = model.args.text_config['hidden_size']
     if tuple(model.model.plan) != PLAN:
         raise ValueError('reference execution plan is not the expected 56 visits')
@@ -54,7 +55,7 @@ def record(args, db, model, tokenizer, corpus):
     ''')
     db.executemany('INSERT INTO meta VALUES (?,?)', [('revision', REVISION), ('teacher', str(args.teacher.resolve())),
                    ('teacher_config_sha256', hashlib.sha256((args.teacher / 'config.json').read_bytes()).hexdigest()),
-                   ('corpus_sha256', hashlib.sha256(CORPUS.read_bytes()).hexdigest())])
+                   ('corpus_sha256', corpus_sha256)])
     visit = 0
 
     def tapped(layer, mlp):
@@ -92,6 +93,7 @@ def record(args, db, model, tokenizer, corpus):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--teacher', type=Path, default=Path.home() / 'models/sn/mlx8')
+    parser.add_argument('--corpus', type=Path, default=CORPUS, help='JSON pairs of user and assistant messages')
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--device', choices=['cpu', 'gpu'], required=True)
     parser.add_argument('--prompts', type=int, default=16)
