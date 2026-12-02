@@ -16,8 +16,7 @@ using namespace metal;
 // NVFP4 and NVFP4_64: the column tile reads each pair of codes' values from the pair table as they are (kFP4Values,
 // twice the E2M1 value, exact in half) and multiplies each 16-group's chain by its scale once, where each weight was
 // scaled and rounded to half: Inkling-2-Mini's GGUF experts of a 4-row decode step took 21.9 ms a cycle instead of
-// 22.2 on an M1 Max, and their products are now exact.
-template <class F> constant constexpr bool kFp4Raw = F::Id == GGUF_FMT_NVFP4 || F::Id == GGUF_FMT_NVFP464;
+// 22.2 on an M1 Max. Scaling after the sum rounds differently, so only Apple7/8's MoE column tiles opt in.
 
 // Each row's sum over groups [g_begin, g_end) of K, of its first `rows` rows (at most Rows): per group one fp32 chain
 // of its 32 products in element order, then added to the row's sum. Every row sums alone, so a row's result does not
@@ -27,10 +26,11 @@ template <class F> constant constexpr bool kFp4Raw = F::Id == GGUF_FMT_NVFP4 || 
 // step rounds once (and as fast as the fma() chain). Each thread loads the next group's payload while the group's FMAs
 // run, and its meta unit when the next group enters a new one, and reads the activations 16 bytes at a time (their
 // rows of K, a multiple of 64, start 16-byte aligned in page-aligned buffers).
-template <class F, ushort Rows>
+template <class F, ushort Rows, bool RawFp4 = false>
 inline void column_dot(device const bfloat *x, uint rows, uint input_size, device uchar *w0, device uchar *w1,
                        device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
                        thread float (&sums)[Rows]) {
+  constexpr bool raw = RawFp4 && (F::Id == GGUF_FMT_NVFP4 || F::Id == GGUF_FMT_NVFP464);
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
   const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
   device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
@@ -44,7 +44,7 @@ inline void column_dot(device const bfloat *x, uint rows, uint input_size, devic
   for (uint g = g_begin; g < g_end; ++g) {
     half4 v[8];   // v[i]: elements 4i..4i+3 of the group
     float2 scale = float2(0.0f);
-    if constexpr (kFp4Raw<F>) {
+    if constexpr (raw) {
       scale = F::coef(m, ushort(g % F::MetaGroups)).s;
 #pragma unroll
       for (ushort c = 0; c < 4; ++c) {
@@ -77,12 +77,12 @@ inline void column_dot(device const bfloat *x, uint rows, uint input_size, devic
         sum = sum + wv.y * xv.y;
         sum = sum + wv.z * xv.z;
         sum = sum + wv.w * xv.w;
-        if (kFp4Raw<F> && (i == 3 || i == 7)) {
+        if (raw && (i == 3 || i == 7)) {
           half_sums[i / 4] = sum;
           sum = 0.0f;
         }
       }
-      if constexpr (kFp4Raw<F>) sum = half_sums[0] * scale.x + half_sums[1] * scale.y;
+      if constexpr (raw) sum = half_sums[0] * scale.x + half_sums[1] * scale.y;
       sums[r] += sum;
     }
   }
@@ -98,7 +98,8 @@ inline void column_dot_rows(device const bfloat *x, uint rows, uint input_size, 
                             thread float (&sums)[Rows]) {
   for (ushort r = 0; r < Rows; ++r) {
     float one[1] = {0.0f};
-    if (r < rows) column_dot<F, 1>(x + ulong(r) * input_size, 1, input_size, w0, w1, meta, column, g_begin, g_end, tl, one);
+    if (r < rows)
+      column_dot<F, 1, true>(x + ulong(r) * input_size, 1, input_size, w0, w1, meta, column, g_begin, g_end, tl, one);
     sums[r] = one[0];
   }
 }
