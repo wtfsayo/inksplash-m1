@@ -744,12 +744,11 @@ uint32_t parseSamples(std::string_view value) {
   return static_cast<uint32_t>(parsed);
 }
 
-// A context limit, as serve's --max-context: a positive token count.
-uint32_t parseMaxContext(std::string_view value) {
+uint32_t parseTokenCount(std::string_view option, std::string_view value) {
   uint32_t tokens = 0;
   const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), tokens);
   if (error != std::errc{} || end != value.data() + value.size() || !tokens)
-    throw std::invalid_argument("--max-context takes a positive token count");
+    throw std::invalid_argument(std::string(option) + " takes a positive token count");
   return tokens;
 }
 
@@ -916,7 +915,7 @@ int main(int argc, char **argv) {
                    "[--scenario NAME[,NAME...]] [--ane-ffn-share SHARE "
                    "[--ane-ffn-minimum-rows ROWS]] [--max-context TOKENS] "
                    "[--activations auto|bf16] [--verify-rows all|auto] "
-                   "[--logits DIR [--logits-from DIR | --logits-questions FILE] [--logits-width LANES]]\n"
+                   "[--logits DIR [--logits-from DIR | --logits-questions FILE] [--logits-width LANES] [--logits-tokens N]]\n"
                    "  NAME: decode, partial, short, transcripts, context, exact, logits or resume "
                    "(default: decode,partial,context)\n"
                    "  SHARE: the prefill FFN's Neural Engine share in [0, 1) "
@@ -933,7 +932,8 @@ int main(int argc, char **argv) {
                    "  DIR: the logits scenario's dump, and the earlier dump whose "
                    "prefixes it scores (default: its own greedy transcripts')\n"
                    "  LANES: the score requests the logits scenario runs at once "
-                   "(default: 1)\n";
+                   "(default: 1)\n"
+                   "  N: score token IDs 0 through N-1, omitting padded head rows (default: the whole head)\n";
       return 2;
     }
     uint32_t samples = 1;
@@ -946,6 +946,7 @@ int main(int argc, char **argv) {
     model::VerifyRows verifyRows = model::VerifyRows::All;
     std::optional<std::filesystem::path> logitsDirectory, logitsFrom, logitsQuestions;
     uint32_t logitsWidth = 1;
+    std::optional<uint32_t> logitsTokens;
     bool logitsOptions = false;
     for (int index = 3; index < argc; index += 2) {
       if (index + 1 >= argc)
@@ -962,7 +963,7 @@ int main(int argc, char **argv) {
       } else if (option == "--ane-ffn-minimum-rows") {
         aneFfnMinimumRows = parseAneFfnMinimumRows(argv[index + 1]);
       } else if (option == "--max-context") {
-        maxContext = parseMaxContext(argv[index + 1]);
+        maxContext = parseTokenCount(option, argv[index + 1]);
       } else if (option == "--activations") {
         int8Activations = parseInt8Activations(argv[index + 1]);
       } else if (option == "--verify-rows") {
@@ -974,6 +975,7 @@ int main(int argc, char **argv) {
         logitsDirectory = std::filesystem::path(argv[index + 1]);
       } else if (option == "--logits-from") {
         logitsFrom = std::filesystem::path(argv[index + 1]);
+        logitsOptions = true;
       } else if (option == "--logits-questions") {
         logitsQuestions = std::filesystem::path(argv[index + 1]);
         logitsOptions = true;
@@ -982,6 +984,9 @@ int main(int argc, char **argv) {
         logitsOptions = true;
         if (logitsWidth > model::ExecutionLimits::maximumBatchWidth)
           throw std::invalid_argument("--logits-width exceeds the batch width");
+      } else if (option == "--logits-tokens") {
+        logitsTokens = parseTokenCount(option, argv[index + 1]);
+        logitsOptions = true;
       } else {
         throw std::invalid_argument("unknown benchmark option");
       }
@@ -989,7 +994,7 @@ int main(int argc, char **argv) {
     if (selected.logits != logitsDirectory.has_value())
       throw std::invalid_argument("the logits scenario and --logits go together");
     if (logitsOptions && !logitsDirectory)
-      throw std::invalid_argument("--logits-from and --logits-width need --logits");
+      throw std::invalid_argument("logits options require --logits");
     if (progressPath)
       progress = std::make_unique<ProgressJournal>(*progressPath, samples);
 
@@ -1494,9 +1499,11 @@ int main(int argc, char **argv) {
               dump.records.emplace_back(sequence, question + prefix * answered / kPrefixes);
           }
       }
+      if (logitsTokens && *logitsTokens > capabilities.vocabularySize)
+        throw std::invalid_argument("--logits-tokens exceeds the model vocabulary");
       std::filesystem::create_directories(*logitsDirectory);
       writeLogitDump(*logitsDirectory, dump);
-      std::vector<uint32_t> vocabulary(capabilities.vocabularySize);
+      std::vector<uint32_t> vocabulary(logitsTokens.value_or(capabilities.vocabularySize));
       std::iota(vocabulary.begin(), vocabulary.end(), 0u);
       std::ofstream logits(*logitsDirectory / "logits.f32", std::ios::binary | std::ios::trunc);
       for (size_t first = 0; first < dump.records.size(); first += logitsWidth) {
