@@ -102,6 +102,10 @@ python3 bench/inkling/assemble.py ~/models/Inkling-2-Mini-MLX-4bit ~/models/inkl
     --dflash2 ~/models/Inkling-2-Mini-DFlash2 --gguf ~/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf
 ```
 
+**With an attention LoRA:** give `assemble.py` a separate output directory and add `--lora /path/to/adapter.gguf` to the GGUF command above. Serve that directory to use the adapter, or serve the original directory for stock Inkling. The base GGUF and the draft stay unchanged.
+
+The [Pi adapter](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted-lora-F16.gguf) was tested with the UD-Q4_K_M target and DFlash2. On 328 direct coding prompts at a 16K output cap it passed 284, versus 279 for stock. With the Pi coding agent on eight local tasks it passed seven, versus eight for stock. These are results from the earlier native adapter build, not a repeat on this branch. The [1.7.4 adapter PR](https://github.com/paperniuk/splash/pull/111) reports separate kernel tests and timings.
+
 ### 4. Start the server
 
 ```bash
@@ -162,6 +166,21 @@ then run `pi --provider inkling --model inkling-2-mini`.
 `bench/inkling/decode_bench.sh` reproduces the speed table above, `logits_check.sh` checks the outputs against
 MLX-VLM, and `agent/run_pi.py` runs the coding-agent test; [bench/inkling](bench/inkling/README.md) explains
 each.
+
+## SenseNova-Loop-9B
+
+This fork also runs the text model with [its DFlash2 draft](https://huggingface.co/sensenova/SenseNova-Loop-9B-DFlash2). The middle 24 layers run twice. They share weights, but each visit keeps its own attention or recurrent state. Use the SenseNova draft, not either of the Inkling drafts.
+
+To prepare a local MLX target and its draft with this checkout's engine, run the following from the repository root. `MODEL` is the prepared directory, not another copy of the weights.
+
+```bash
+MODEL=$(uv run --with-requirements install/requirements.txt python -m install.local \
+    ~/models/SenseNova-Loop-9B-MLX-8bit --draft-model ~/models/SenseNova-Loop-9B-DFlash2) &&
+uv run --with-requirements install/requirements.txt python -m server.server \
+    --model local/SenseNova-Loop-9B --binary build/splash "$MODEL"
+```
+
+For offline weight experiments, see [weight editing on Apple silicon](bench/weight-edits/README.md). It includes the matched stock and edited GGUF builder for Inkling and the mixed-precision calibration tools for SenseNova. The repository does not contain model weights.
 
 ## The rest of Splash
 
